@@ -231,20 +231,52 @@ fn render_commits(app: &SpoolApp, canvas: &mut Canvas, area: Rect) {
 }
 
 enum RenderedDiffRow {
-    HunkHeader(String),
+    FileHeader(String),
+    HunkHeader(String, bool),
     Line(DiffLine),
 }
 
 fn flatten_diff(app: &SpoolApp) -> Vec<RenderedDiffRow> {
+    if app.pane == Pane::Commits {
+        let mut rows = Vec::new();
+        for diff in &app.commit_diffs {
+            rows.push(RenderedDiffRow::FileHeader(format!(
+                "── {} (+{} -{}) ──",
+                diff.path, diff.additions, diff.deletions
+            )));
+            for hunk in &diff.hunks {
+                rows.push(RenderedDiffRow::HunkHeader(
+                    format!(
+                        "@@ -{},{} +{},{} @@",
+                        hunk.old_start, hunk.old_count, hunk.new_start, hunk.new_count
+                    ),
+                    false,
+                ));
+                let lines = match app.diff_mode {
+                    DiffMode::InPlace => hunk.lines.clone(),
+                    DiffMode::Unified => hunk.to_unified_lines(),
+                };
+                for line in lines {
+                    rows.push(RenderedDiffRow::Line(line));
+                }
+            }
+        }
+        return rows;
+    }
     let Some(diff) = &app.current_diff else {
         return Vec::new();
     };
     let mut rows = Vec::new();
-    for hunk in &diff.hunks {
-        rows.push(RenderedDiffRow::HunkHeader(format!(
-            "@@ -{},{} +{},{} @@",
-            hunk.old_start, hunk.old_count, hunk.new_start, hunk.new_count
-        )));
+    for (hi, hunk) in diff.hunks.iter().enumerate() {
+        let selected = !app.staged_diff && hi == app.hunk_idx;
+        let tag = if selected { "  [h: stage hunk]" } else { "" };
+        rows.push(RenderedDiffRow::HunkHeader(
+            format!(
+                "@@ -{},{} +{},{} @@{tag}",
+                hunk.old_start, hunk.old_count, hunk.new_start, hunk.new_count
+            ),
+            selected,
+        ));
         let lines = match app.diff_mode {
             DiffMode::InPlace => hunk.lines.clone(),
             DiffMode::Unified => hunk.to_unified_lines(),
@@ -257,46 +289,60 @@ fn flatten_diff(app: &SpoolApp) -> Vec<RenderedDiffRow> {
 }
 
 fn render_diff(app: &SpoolApp, canvas: &mut Canvas, area: Rect) {
-    let title = match &app.current_diff {
-        Some(diff) => format!(
-            "Diff · {} ({}) +{} -{}",
-            diff.path,
-            if app.staged_diff {
-                "staged"
-            } else {
-                "unstaged"
-            },
-            diff.additions,
-            diff.deletions
-        ),
-        None => "Diff".into(),
+    let title = if app.pane == Pane::Commits {
+        match app.snapshot.commits.get(app.commit_idx) {
+            Some(c) => format!(
+                "Commit {} · {} ({} files)",
+                c.short_id,
+                c.summary,
+                app.commit_diffs.len()
+            ),
+            None => "Commit diff".into(),
+        }
+    } else {
+        match &app.current_diff {
+            Some(diff) => format!(
+                "Diff · {} ({}) +{} -{}",
+                diff.path,
+                if app.staged_diff {
+                    "staged"
+                } else {
+                    "unstaged"
+                },
+                diff.additions,
+                diff.deletions
+            ),
+            None => "Diff".into(),
+        }
     };
     let inner = canvas.frame(
         area,
         Frame {
             active: false,
-            footer: "J/K scroll · d in-place/unified · s staged/unstaged",
+            footer: "J/K scroll · [/] hunk · h stage hunk · d in-place/unified",
             ..Frame::new(&title)
         },
     );
     if inner.is_empty() {
         return;
     }
-    let Some(diff) = &app.current_diff else {
-        canvas.label(
-            inner,
-            "Select a changed file to inspect its in-place diff.",
-            Role::Muted,
-        );
-        return;
-    };
-    if diff.binary {
-        canvas.label(
-            inner,
-            "Binary or oversized file (diff omitted).",
-            Role::Muted,
-        );
-        return;
+    if app.pane != Pane::Commits {
+        let Some(diff) = &app.current_diff else {
+            canvas.label(
+                inner,
+                "Select a changed file to inspect its in-place diff.",
+                Role::Muted,
+            );
+            return;
+        };
+        if diff.binary {
+            canvas.label(
+                inner,
+                "Binary or oversized file (diff omitted).",
+                Role::Muted,
+            );
+            return;
+        }
     }
 
     let rows = flatten_diff(app);
@@ -313,8 +359,11 @@ fn render_diff(app: &SpoolApp, canvas: &mut Canvas, area: Rect) {
     for (i, row) in rows.iter().skip(scroll).take(height).enumerate() {
         let r = Rect::new(inner.x, inner.y + i as u16, content_w, 1);
         match row {
-            RenderedDiffRow::HunkHeader(hdr) => {
-                canvas.label(r, hdr, Role::Info);
+            RenderedDiffRow::FileHeader(hdr) => {
+                canvas.label(r, hdr, Role::Accent);
+            }
+            RenderedDiffRow::HunkHeader(hdr, selected) => {
+                canvas.label(r, hdr, if *selected { Role::Changed } else { Role::Info });
             }
             RenderedDiffRow::Line(line) => {
                 let lineno = line
