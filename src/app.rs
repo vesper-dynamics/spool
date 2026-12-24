@@ -121,8 +121,12 @@ pub struct SpoolApp {
     pub commit_idx: usize,
     /// Vertical scroll offset in the diff pane.
     pub diff_scroll: usize,
+    /// Selected hunk index for single-hunk staging (`[` / `]` and `h`).
+    pub hunk_idx: usize,
     /// Cached diff for the currently selected file.
     pub current_diff: Option<FileDiff>,
+    /// Cached commit-to-commit diffs when browsing the Commits pane.
+    pub commit_diffs: Vec<FileDiff>,
     /// Transient status notice shown in the top/bottom bar.
     pub notice: Option<String>,
     /// Resolved color theme.
@@ -159,7 +163,9 @@ impl SpoolApp {
             branch_idx: 0,
             commit_idx: 0,
             diff_scroll: 0,
+            hunk_idx: 0,
             current_diff: None,
+            commit_diffs: Vec::new(),
             notice: None,
             theme,
             depth,
@@ -229,11 +235,21 @@ impl SpoolApp {
         }
     }
 
-    /// Recompute the in-place diff for the currently selected file.
+    /// Recompute the in-place diff for the currently selected file or commit.
     pub fn reload_diff(&mut self) {
+        self.hunk_idx = 0;
+        self.diff_scroll = 0;
+        if self.pane == Pane::Commits {
+            self.commit_diffs = self
+                .snapshot
+                .commits
+                .get(self.commit_idx)
+                .and_then(|c| bd_git::diff_commit(&self.root, &c.id, 3).ok())
+                .unwrap_or_default();
+            return;
+        }
         let Some(entry) = self.selected_file() else {
             self.current_diff = None;
-            self.diff_scroll = 0;
             return;
         };
         let path = entry.path.clone();
@@ -245,7 +261,6 @@ impl SpoolApp {
         };
         self.staged_diff = use_staged;
         self.current_diff = bd_git::diff_file(&self.root, &path, use_staged, 3).ok();
-        self.diff_scroll = 0;
     }
 
     /// Process one decoded terminal key/mouse event and return the next [`Action`].
@@ -401,14 +416,17 @@ impl SpoolApp {
             Key::Char('r') => Action::Refresh,
             Key::Tab => {
                 self.pane = self.pane.next();
+                self.reload_diff();
                 Action::Draw
             }
             Key::Modified(inner, mods) if *inner == Key::Tab && mods.shift => {
                 self.pane = self.pane.prev();
+                self.reload_diff();
                 Action::Draw
             }
             Key::Char('1') => {
                 self.pane = Pane::Files;
+                self.reload_diff();
                 Action::Draw
             }
             Key::Char('2') => {
@@ -417,7 +435,45 @@ impl SpoolApp {
             }
             Key::Char('3') => {
                 self.pane = Pane::Commits;
+                self.reload_diff();
                 Action::Draw
+            }
+            Key::Char('[') if self.pane == Pane::Files => {
+                self.hunk_idx = self.hunk_idx.saturating_sub(1);
+                Action::Draw
+            }
+            Key::Char(']') if self.pane == Pane::Files => {
+                if let Some(diff) = &self.current_diff
+                    && !diff.hunks.is_empty()
+                {
+                    self.hunk_idx = (self.hunk_idx + 1).min(diff.hunks.len() - 1);
+                }
+                Action::Draw
+            }
+            Key::Char('h') if self.pane == Pane::Files => {
+                if self.staged_diff {
+                    self.notice = Some("Switch to unstaged diff (s) to stage a hunk".into());
+                    return Action::Draw;
+                }
+                let Some(diff) = self.current_diff.clone() else {
+                    return Action::Ignore;
+                };
+                match bd_git::stage_hunk(&self.root, &diff, self.hunk_idx) {
+                    Ok(()) => {
+                        self.notice = Some(format!("Staged hunk #{}", self.hunk_idx + 1));
+                        Action::Refresh
+                    }
+                    Err(bd_git::Error::Stale) => {
+                        self.notice = Some(
+                            "File changed on disk while reviewing · press r to refresh".into(),
+                        );
+                        Action::Draw
+                    }
+                    Err(_) => {
+                        self.notice = Some("Could not stage selected hunk".into());
+                        Action::Draw
+                    }
+                }
             }
             Key::Char('d') => {
                 self.diff_mode = self.diff_mode.toggle();
@@ -556,8 +612,12 @@ impl SpoolApp {
             Pane::Commits => {
                 let len = self.snapshot.commits.len();
                 if len > 0 {
-                    self.commit_idx =
+                    let next =
                         (self.commit_idx as isize + delta).clamp(0, (len - 1) as isize) as usize;
+                    if next != self.commit_idx {
+                        self.commit_idx = next;
+                        self.reload_diff();
+                    }
                 }
             }
         }
