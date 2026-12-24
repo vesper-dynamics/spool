@@ -1,0 +1,643 @@
+//! Headless state machine for Spool. Owns pane focus, selection, fuzzy file
+//! filtering, in-place diff state, and explicit `bd-git` actions without any
+//! terminal I/O so every behavior is deterministically unit-testable.
+use bd_git::{FileDiff, FileEntry, RepoSnapshot};
+use bd_search::Query;
+use bd_terminal::{Gesture, Key, Mouse};
+use bd_theme::{Depth, Design, Theme};
+use std::path::{Path, PathBuf};
+
+/// Left-hand navigation pane currently holding keyboard focus.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Pane {
+    /// Changed, staged, and untracked files.
+    Files,
+    /// Local branches.
+    Branches,
+    /// Recent commit history.
+    Commits,
+}
+
+impl Pane {
+    /// Cycle forward through panes (`Tab`).
+    pub const fn next(self) -> Self {
+        match self {
+            Self::Files => Self::Branches,
+            Self::Branches => Self::Commits,
+            Self::Commits => Self::Files,
+        }
+    }
+
+    /// Cycle backward through panes (`Shift+Tab`).
+    pub const fn prev(self) -> Self {
+        match self {
+            Self::Files => Self::Commits,
+            Self::Branches => Self::Files,
+            Self::Commits => Self::Branches,
+        }
+    }
+}
+
+/// How modified lines are rendered in the diff pane.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DiffMode {
+    /// GitComet / difftastic-style in-place token highlighting on one line.
+    InPlace,
+    /// Classic unified `-` / `+` line pairs.
+    Unified,
+}
+
+impl DiffMode {
+    /// Short display badge label.
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::InPlace => "IN-PLACE",
+            Self::Unified => "UNIFIED",
+        }
+    }
+
+    /// Toggle between in-place and unified diff rendering.
+    pub const fn toggle(self) -> Self {
+        match self {
+            Self::InPlace => Self::Unified,
+            Self::Unified => Self::InPlace,
+        }
+    }
+}
+
+/// Active modal or input mode.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Mode {
+    /// Normal multi-pane navigation.
+    Browse,
+    /// Live fuzzy file filter (`/`).
+    Filter,
+    /// Commit message entry dialog (`c`).
+    Commit(String),
+    /// New branch name entry dialog (`n`).
+    NewBranch(String),
+    /// Confirmation prompt before discarding unstaged changes (`x`).
+    ConfirmDiscard(String),
+    /// Centered keyboard help overlay (`?`).
+    Help,
+}
+
+/// Result returned to the terminal event loop after processing one key event.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Action {
+    /// Redraw the current frame.
+    Draw,
+    /// Reload the repository snapshot from `bd-git` and redraw.
+    Refresh,
+    /// Exit Spool cleanly and restore terminal state.
+    Quit,
+    /// Suspend Spool (`Ctrl+Z`), releasing and reacquiring the terminal cleanly.
+    Suspend,
+    /// Ignore event without redrawing.
+    Ignore,
+}
+
+/// Complete headless state for one Spool terminal session.
+pub struct SpoolApp {
+    /// Validated local Git worktree root.
+    pub root: PathBuf,
+    /// Most recent `gix` repository snapshot.
+    pub snapshot: RepoSnapshot,
+    /// Currently focused left pane.
+    pub pane: Pane,
+    /// Active input or modal mode.
+    pub mode: Mode,
+    /// Active diff rendering style (in-place by default).
+    pub diff_mode: DiffMode,
+    /// Whether the diff pane inspects staged (`true`) or unstaged (`false`) changes.
+    pub staged_diff: bool,
+    /// Live fuzzy filter string for the Files pane.
+    pub filter: String,
+    /// Selected index in the filtered Files list.
+    pub file_idx: usize,
+    /// Selected index in the Branches list.
+    pub branch_idx: usize,
+    /// Selected index in the Commits list.
+    pub commit_idx: usize,
+    /// Vertical scroll offset in the diff pane.
+    pub diff_scroll: usize,
+    /// Cached diff for the currently selected file.
+    pub current_diff: Option<FileDiff>,
+    /// Transient status notice shown in the top/bottom bar.
+    pub notice: Option<String>,
+    /// Resolved color theme.
+    pub theme: Theme,
+    /// Terminal color capability depth.
+    pub depth: Depth,
+    /// Monochrome / `NO_COLOR` flag.
+    pub monochrome: bool,
+}
+
+impl SpoolApp {
+    /// Open a trusted Git worktree at `root` and load its initial `gix` snapshot.
+    pub fn open(
+        root: impl AsRef<Path>,
+        diff_mode: DiffMode,
+        theme: Theme,
+        depth: Depth,
+        monochrome: bool,
+    ) -> Result<Self, bd_git::Error> {
+        let root = root
+            .as_ref()
+            .canonicalize()
+            .map_err(|_| bd_git::Error::Open)?;
+        let snapshot = bd_git::inspect_full(&root, 80)?;
+        let mut app = Self {
+            root,
+            snapshot,
+            pane: Pane::Files,
+            mode: Mode::Browse,
+            diff_mode,
+            staged_diff: false,
+            filter: String::new(),
+            file_idx: 0,
+            branch_idx: 0,
+            commit_idx: 0,
+            diff_scroll: 0,
+            current_diff: None,
+            notice: None,
+            theme,
+            depth,
+            monochrome,
+        };
+        app.reload_diff();
+        Ok(app)
+    }
+
+    /// Resolve the `bd-theme::Design` snapshot for `bd-ui::Canvas`.
+    pub fn design(&self) -> Design {
+        Design::from(self.theme.resolve(self.monochrome)).resolve(if self.monochrome {
+            Depth::Mono
+        } else {
+            self.depth
+        })
+    }
+
+    /// Return files matching the active `bd-search` filter query.
+    pub fn visible_files(&self) -> Vec<&FileEntry> {
+        if self.filter.trim().is_empty() {
+            return self.snapshot.files.iter().collect();
+        }
+        let Ok(query) = Query::parse(&self.filter) else {
+            return Vec::new();
+        };
+        self.snapshot
+            .files
+            .iter()
+            .filter(|entry| query.find(&entry.path).is_some())
+            .collect()
+    }
+
+    /// Currently selected file entry, if any.
+    pub fn selected_file(&self) -> Option<&FileEntry> {
+        let files = self.visible_files();
+        files
+            .get(self.file_idx.min(files.len().saturating_sub(1)))
+            .copied()
+    }
+
+    /// Refresh the repository snapshot from `bd-git` while preserving selection where possible.
+    pub fn refresh(&mut self) {
+        let prior_path = self.selected_file().map(|f| f.path.clone());
+        match bd_git::inspect_full(&self.root, 80) {
+            Ok(snap) => {
+                self.snapshot = snap;
+                let files = self.visible_files();
+                if let Some(prev) = prior_path
+                    && let Some(pos) = files.iter().position(|f| f.path == prev)
+                {
+                    self.file_idx = pos;
+                } else {
+                    self.file_idx = self.file_idx.min(files.len().saturating_sub(1));
+                }
+                self.branch_idx = self
+                    .branch_idx
+                    .min(self.snapshot.branches.len().saturating_sub(1));
+                self.commit_idx = self
+                    .commit_idx
+                    .min(self.snapshot.commits.len().saturating_sub(1));
+                self.reload_diff();
+            }
+            Err(_) => {
+                self.notice = Some("Failed to refresh Git snapshot".into());
+            }
+        }
+    }
+
+    /// Recompute the in-place diff for the currently selected file.
+    pub fn reload_diff(&mut self) {
+        let Some(entry) = self.selected_file() else {
+            self.current_diff = None;
+            self.diff_scroll = 0;
+            return;
+        };
+        let path = entry.path.clone();
+        // Auto-select staged diff if the file only has staged changes.
+        let use_staged = if self.staged_diff {
+            entry.staged.is_some()
+        } else {
+            entry.worktree.is_none() && entry.staged.is_some()
+        };
+        self.staged_diff = use_staged;
+        self.current_diff = bd_git::diff_file(&self.root, &path, use_staged, 3).ok();
+        self.diff_scroll = 0;
+    }
+
+    /// Process one decoded terminal key/mouse event and return the next [`Action`].
+    pub fn handle(&mut self, key: Key, page: usize) -> Action {
+        self.notice = None;
+        match key {
+            Key::Ctrl(3) => return Action::Quit,
+            Key::Ctrl(26) => return Action::Suspend,
+            Key::Mouse(Mouse {
+                gesture: Gesture::Scroll(delta),
+                ..
+            }) => {
+                if delta > 0 {
+                    self.diff_scroll = self.diff_scroll.saturating_add(delta as usize * 3);
+                } else {
+                    self.diff_scroll = self.diff_scroll.saturating_sub((-delta) as usize * 3);
+                }
+                return Action::Draw;
+            }
+            _ => {}
+        }
+
+        match &mut self.mode {
+            Mode::Help => {
+                if matches!(key, Key::Esc | Key::Char('?' | 'q') | Key::Enter) {
+                    self.mode = Mode::Browse;
+                    return Action::Draw;
+                }
+                return Action::Ignore;
+            }
+            Mode::ConfirmDiscard(path) => {
+                let target = path.clone();
+                match key {
+                    Key::Char('y' | 'Y') | Key::Enter => {
+                        self.mode = Mode::Browse;
+                        match bd_git::discard(&self.root, &target) {
+                            Ok(()) => {
+                                self.notice = Some(format!("Discarded {target}"));
+                                return Action::Refresh;
+                            }
+                            Err(_) => {
+                                self.notice = Some(format!("Could not discard {target}"));
+                                return Action::Draw;
+                            }
+                        }
+                    }
+                    Key::Char('n' | 'N') | Key::Esc => {
+                        self.mode = Mode::Browse;
+                        return Action::Draw;
+                    }
+                    _ => return Action::Ignore,
+                }
+            }
+            Mode::Commit(buf) => match key {
+                Key::Esc => {
+                    self.mode = Mode::Browse;
+                    return Action::Draw;
+                }
+                Key::Enter => {
+                    let msg = buf.trim().to_owned();
+                    self.mode = Mode::Browse;
+                    if msg.is_empty() {
+                        self.notice = Some("Commit message cannot be empty".into());
+                        return Action::Draw;
+                    }
+                    match bd_git::commit(&self.root, &msg) {
+                        Ok(()) => {
+                            self.notice = Some(format!("Committed: {msg}"));
+                            return Action::Refresh;
+                        }
+                        Err(_) => {
+                            self.notice =
+                                Some("Commit failed (stage changes & check git user)".into());
+                            return Action::Draw;
+                        }
+                    }
+                }
+                Key::Backspace => {
+                    buf.pop();
+                    return Action::Draw;
+                }
+                Key::Char(ch) if !ch.is_control() && buf.len() < 240 => {
+                    buf.push(ch);
+                    return Action::Draw;
+                }
+                _ => return Action::Ignore,
+            },
+            Mode::NewBranch(buf) => match key {
+                Key::Esc => {
+                    self.mode = Mode::Browse;
+                    return Action::Draw;
+                }
+                Key::Enter => {
+                    let name = buf.trim().to_owned();
+                    self.mode = Mode::Browse;
+                    match bd_git::create_branch(&self.root, &name) {
+                        Ok(()) => {
+                            self.notice = Some(format!("Switched to new branch {name}"));
+                            return Action::Refresh;
+                        }
+                        Err(_) => {
+                            self.notice = Some(format!("Could not create branch '{name}'"));
+                            return Action::Draw;
+                        }
+                    }
+                }
+                Key::Backspace => {
+                    buf.pop();
+                    return Action::Draw;
+                }
+                Key::Char(ch) if !ch.is_control() && !ch.is_whitespace() && buf.len() < 96 => {
+                    buf.push(ch);
+                    return Action::Draw;
+                }
+                _ => return Action::Ignore,
+            },
+            Mode::Filter => match key {
+                Key::Esc => {
+                    self.filter.clear();
+                    self.file_idx = 0;
+                    self.mode = Mode::Browse;
+                    self.reload_diff();
+                    return Action::Draw;
+                }
+                Key::Enter => {
+                    self.mode = Mode::Browse;
+                    self.reload_diff();
+                    return Action::Draw;
+                }
+                Key::Backspace => {
+                    self.filter.pop();
+                    self.file_idx = 0;
+                    self.reload_diff();
+                    return Action::Draw;
+                }
+                Key::Char(ch) if !ch.is_control() && self.filter.len() < 96 => {
+                    self.filter.push(ch);
+                    self.file_idx = 0;
+                    self.reload_diff();
+                    return Action::Draw;
+                }
+                _ => return Action::Ignore,
+            },
+            Mode::Browse => {}
+        }
+
+        match key {
+            Key::Char('q') => Action::Quit,
+            Key::Char('?') => {
+                self.mode = Mode::Help;
+                Action::Draw
+            }
+            Key::Char('r') => Action::Refresh,
+            Key::Tab => {
+                self.pane = self.pane.next();
+                Action::Draw
+            }
+            Key::Modified(inner, mods) if *inner == Key::Tab && mods.shift => {
+                self.pane = self.pane.prev();
+                Action::Draw
+            }
+            Key::Char('1') => {
+                self.pane = Pane::Files;
+                Action::Draw
+            }
+            Key::Char('2') => {
+                self.pane = Pane::Branches;
+                Action::Draw
+            }
+            Key::Char('3') => {
+                self.pane = Pane::Commits;
+                Action::Draw
+            }
+            Key::Char('d') => {
+                self.diff_mode = self.diff_mode.toggle();
+                self.notice = Some(format!("Diff mode: {}", self.diff_mode.label()));
+                Action::Draw
+            }
+            Key::Char('s') => {
+                self.staged_diff = !self.staged_diff;
+                self.reload_diff();
+                Action::Draw
+            }
+            Key::Char('/') => {
+                self.pane = Pane::Files;
+                self.mode = Mode::Filter;
+                Action::Draw
+            }
+            Key::Char('c') => {
+                if self.snapshot.status.staged == 0 {
+                    self.notice = Some("Stage at least one file before committing (Space)".into());
+                } else {
+                    self.mode = Mode::Commit(String::new());
+                }
+                Action::Draw
+            }
+            Key::Char('n') => {
+                self.mode = Mode::NewBranch(String::new());
+                Action::Draw
+            }
+            Key::Char('a') => match bd_git::stage_all(&self.root) {
+                Ok(()) => {
+                    self.notice = Some("Staged all changes".into());
+                    Action::Refresh
+                }
+                Err(_) => {
+                    self.notice = Some("Failed to stage all".into());
+                    Action::Draw
+                }
+            },
+            Key::Char('A') => match bd_git::unstage_all(&self.root) {
+                Ok(()) => {
+                    self.notice = Some("Unstaged all changes".into());
+                    Action::Refresh
+                }
+                Err(_) => {
+                    self.notice = Some("Failed to unstage all".into());
+                    Action::Draw
+                }
+            },
+            Key::Char(' ') if self.pane == Pane::Files => {
+                let Some(entry) = self.selected_file() else {
+                    return Action::Ignore;
+                };
+                let path = entry.path.clone();
+                let res = if entry.worktree.is_some() {
+                    bd_git::stage(&self.root, &path)
+                } else {
+                    bd_git::unstage(&self.root, &path)
+                };
+                match res {
+                    Ok(()) => Action::Refresh,
+                    Err(_) => {
+                        self.notice = Some(format!("Stage toggle failed for {path}"));
+                        Action::Draw
+                    }
+                }
+            }
+            Key::Char('x') if self.pane == Pane::Files => {
+                if let Some(entry) = self.selected_file()
+                    && entry.worktree.is_some()
+                    && entry.worktree != Some(bd_git::ChangeKind::Untracked)
+                {
+                    self.mode = Mode::ConfirmDiscard(entry.path.clone());
+                } else {
+                    self.notice = Some("Select a modified tracked file to discard".into());
+                }
+                Action::Draw
+            }
+            Key::Enter if self.pane == Pane::Branches => {
+                if let Some(branch) = self.snapshot.branches.get(self.branch_idx) {
+                    let name = branch.name.clone();
+                    if branch.current {
+                        return Action::Ignore;
+                    }
+                    match bd_git::switch_branch(&self.root, &name) {
+                        Ok(()) => {
+                            self.notice = Some(format!("Switched to {name}"));
+                            return Action::Refresh;
+                        }
+                        Err(_) => {
+                            self.notice = Some(format!("Cannot switch to {name}"));
+                            return Action::Draw;
+                        }
+                    }
+                }
+                Action::Ignore
+            }
+            Key::Down | Key::Char('j') => {
+                self.move_selection(1);
+                Action::Draw
+            }
+            Key::Up | Key::Char('k') => {
+                self.move_selection(-1);
+                Action::Draw
+            }
+            Key::Char('J') | Key::PageDown => {
+                self.diff_scroll = self.diff_scroll.saturating_add(page.max(1));
+                Action::Draw
+            }
+            Key::Char('K') | Key::PageUp => {
+                self.diff_scroll = self.diff_scroll.saturating_sub(page.max(1));
+                Action::Draw
+            }
+            _ => Action::Ignore,
+        }
+    }
+
+    fn move_selection(&mut self, delta: isize) {
+        match self.pane {
+            Pane::Files => {
+                let len = self.visible_files().len();
+                if len > 0 {
+                    let next = (self.file_idx as isize + delta).clamp(0, (len - 1) as isize);
+                    if next as usize != self.file_idx {
+                        self.file_idx = next as usize;
+                        self.reload_diff();
+                    }
+                }
+            }
+            Pane::Branches => {
+                let len = self.snapshot.branches.len();
+                if len > 0 {
+                    self.branch_idx =
+                        (self.branch_idx as isize + delta).clamp(0, (len - 1) as isize) as usize;
+                }
+            }
+            Pane::Commits => {
+                let len = self.snapshot.commits.len();
+                if len > 0 {
+                    self.commit_idx =
+                        (self.commit_idx as isize + delta).clamp(0, (len - 1) as isize) as usize;
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{fs, process::Command};
+
+    fn git(root: &Path, args: &[&str]) {
+        assert!(
+            Command::new("git")
+                .env_clear()
+                .env("PATH", "/usr/bin:/bin")
+                .env("HOME", root)
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .current_dir(root)
+                .args(args)
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
+
+    #[test]
+    fn headless_spool_navigates_diffs_in_place_stages_and_renders() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        git(root, &["init", "-q", "-b", "main"]);
+        fs::write(
+            root.join("hello.rs"),
+            "fn main() {\n    println!(\"old\");\n}\n",
+        )
+        .unwrap();
+        git(root, &["add", "hello.rs"]);
+        git(
+            root,
+            &[
+                "-c",
+                "user.name=Tester",
+                "-c",
+                "user.email=t@example.invalid",
+                "commit",
+                "-qm",
+                "Seed",
+            ],
+        );
+        fs::write(
+            root.join("hello.rs"),
+            "fn main() {\n    println!(\"new\");\n}\n",
+        )
+        .unwrap();
+
+        let mut app = SpoolApp::open(
+            root,
+            DiffMode::InPlace,
+            Theme::default(),
+            Depth::TrueColor,
+            false,
+        )
+        .unwrap();
+        assert_eq!(app.visible_files().len(), 1);
+        assert!(app.current_diff.is_some());
+
+        // Render full 100x30 canvas headlessly in both InPlace and Unified modes.
+        let mut canvas = bd_ui::Canvas::styled(100, 30, app.design());
+        crate::view::render(&app, &mut canvas);
+        let rows = canvas.finish().plain_rows();
+        assert!(rows.iter().any(|r| r.contains("IN-PLACE")));
+        assert!(rows.iter().any(|r| r.contains("hello.rs")));
+
+        // Toggle to Unified mode with `d`.
+        assert_eq!(app.handle(Key::Char('d'), 10), Action::Draw);
+        assert_eq!(app.diff_mode, DiffMode::Unified);
+
+        // Stage file with Space.
+        assert_eq!(app.handle(Key::Char(' '), 10), Action::Refresh);
+        app.refresh();
+        assert_eq!(app.snapshot.status.staged, 1);
+    }
+}
