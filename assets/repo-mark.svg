@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 96 96" role="img" aria-labelledby="title">
+  <title id="title">Spool repository mark: Git branch paths and revision nodes</title>
+  <rect x="3" y="3" width="90" height="90" rx="20" fill="#171321" stroke="#342942" stroke-width="2"/>
+  <g fill="none" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M34 24V71M34 39C58 39 62 36 62 24M34 57C58 57 62 61 62 71" stroke="#bd9bf4" stroke-width="5"/><circle cx="34" cy="24" r="7" fill="#f4f0fc" stroke="none"/><circle cx="34" cy="71" r="7" fill="#f4f0fc" stroke="none"/><circle cx="62" cy="24" r="7" fill="#bd9bf4" stroke="none"/><circle cx="62" cy="71" r="7" fill="#bd9bf4" stroke="none"/><circle cx="34" cy="48" r="5" fill="#f4f0fc" stroke="none"/>
+  </g>
+</svg>

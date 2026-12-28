@@ -1,6 +1,10 @@
 # Spool
 
+<img align="right" src="assets/repo-mark.svg" alt="Spool repository mark: Git branch paths and revision nodes" width="96" height="96">
+
 A fast, `lazygit`-style terminal Git interface for Linux with **in-place inline diffs**, built in pure Rust on **`gix`** (`bd-git`), **`bd-ui`**, and **`bd-terminal`**.
+
+[Build & run](#quick-start) · [Checks](scripts/check) · [Development checkpoint](HANDOFF.md) · [Baby Dragon](https://github.com/vesper-dynamics/baby-dragon)
 
 **Status:** `0.5.0-dev` · Pure Rust · `#![forbid(unsafe_code)]` · `#![deny(missing_docs)]`
 
@@ -23,7 +27,7 @@ A fast, `lazygit`-style terminal Git interface for Linux with **in-place inline 
 ## Why Spool
 
 - **In-place inline diffs by default (GitComet / difftastic style):** Instead of showing every edited line twice as separate `-` and `+` rows, Spool pairs modified lines and highlights the exact removed and inserted code tokens **in place** on a single line. Press `d` anytime to toggle classic unified `-`/`+` view.
-- **Shared Git core with Synweft:** All `gix` inspection, token-level diffing, and validated Git operations live in [`bd-git`](../bd-git/README.md) so terminal (`spool`) and desktop (`synweft`) views stay 100% consistent.
+- **Shared Git core with Synweft:** All `gix` inspection, token-level diffing, and validated Git operations live in [`bd-git`](https://github.com/vesper-dynamics/bd-git/blob/main/README.md) so terminal (`spool`) and desktop (`synweft`) views stay 100% consistent.
 - **Seamless terminal handoff:** Uses `bd-terminal` (`Screen` + `Signals`) and `bd-ui`'s incremental cell diffing—preserving scrollback, restoring raw/alternate-screen modes on exit or `SIGTERM`, and handling `Ctrl+Z` suspend/resume cleanly inside `weft`, Bash, or tmux.
 - **Zero-unsafe, offline-first:** No network access, no background daemon, and 100% headless-testable UI state.
 
