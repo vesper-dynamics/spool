@@ -57,12 +57,14 @@ cargo run --locked -- --mode unified /path/to/repo
 | `c` | Open commit message dialog (`Enter` commits, `Esc` cancels) |
 | `n` | Create and switch to a new branch |
 | `Enter` (on Branches) | Checkout the selected local branch |
-| `x` | Discard unstaged changes on the selected tracked file (with confirmation) |
+| `x` | Discard the reviewed unstaged tracked-file diff (explicit `y` confirms; `n` or Esc cancels) |
 | `/` | Live fuzzy file filter powered by `bd-search` |
 | `r` | Refresh repository snapshot via `gix` |
 | `?` | Toggle help overlay |
 | `Ctrl+Z` | Suspend cleanly and restore terminal state |
 | `q` / `Ctrl+C` | Exit and restore terminal state |
+
+The discard action refuses staged, opaque or stale reviews. It checks the path's current diff, status and branch/HEAD again before the Git checkout. A concurrent change during the checkout itself remains outside that review check.
 
 ## Architecture
 

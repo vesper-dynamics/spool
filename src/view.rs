@@ -417,7 +417,7 @@ fn render_footer(app: &SpoolApp, canvas: &mut Canvas, area: Rect) {
             ("Enter", "Create"),
             ("Esc", "Cancel"),
         ],
-        Mode::ConfirmDiscard(_) => &[("y/Enter", "Discard"), ("n/Esc", "Cancel")],
+        Mode::ConfirmDiscard(_) => &[("y", "Discard"), ("n/Esc", "Cancel")],
         Mode::Help => &[("Esc/?", "Close help")],
         Mode::Browse => &[
             ("Tab", "Pane"),
@@ -444,10 +444,12 @@ fn render_modal(app: &SpoolApp, canvas: &mut Canvas) {
             let body = format!("New branch from HEAD:\n\n> {buf}_");
             canvas.dialog("Create branch", &body, "Enter Create · Esc Cancel");
         }
-        Mode::ConfirmDiscard(path) => {
-            let body =
-                format!("Discard all unstaged edits in:\n\n- {path}\n\nThis cannot be undone.");
-            canvas.dialog("Confirm discard", &body, "y/Enter Discard · n/Esc Cancel");
+        Mode::ConfirmDiscard(review) => {
+            let body = format!(
+                "Discard the reviewed unstaged edits in:\n\n- {}\n\nThis cannot be undone.",
+                review.path
+            );
+            canvas.dialog("Confirm discard", &body, "y Discard · n/Esc Cancel");
         }
         Mode::Help => {
             let body = "# Spool shortcuts\n\

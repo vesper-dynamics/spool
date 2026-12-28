@@ -5,7 +5,7 @@ Initial public implementation of **Spool**, a `lazygit`-style terminal Git UI bu
 ## Verified
 
 - `./scripts/check` passes (`cargo fmt`, `cargo clippy -D warnings`, `cargo test`, `cargo doc -D warnings`, `--help`).
-- Headless unit tests verify repository snapshot loading, in-place vs. unified diff rendering, file staging/unstaging, fuzzy filtering, commit dialog, and branch creation against disposable Git fixtures.
+- Headless fixtures verify repository snapshot loading, in-place vs. unified diff rendering, file staging and explicit reviewed discard. The discard tests reject stale content before and after confirmation, staged/opaque views and bare Enter; a valid reviewed discard preserves the staged index.
 
 ## Open for workstation testing
 

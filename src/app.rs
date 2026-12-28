@@ -77,7 +77,7 @@ pub enum Mode {
     /// New branch name entry dialog (`n`).
     NewBranch(String),
     /// Confirmation prompt before discarding unstaged changes (`x`).
-    ConfirmDiscard(String),
+    ConfirmDiscard(FileDiff),
     /// Centered keyboard help overlay (`?`).
     Help,
 }
@@ -291,11 +291,16 @@ impl SpoolApp {
                 }
                 return Action::Ignore;
             }
-            Mode::ConfirmDiscard(path) => {
-                let target = path.clone();
+            Mode::ConfirmDiscard(review) => {
+                let review = review.clone();
+                let target = review.path.clone();
                 match key {
-                    Key::Char('y' | 'Y') | Key::Enter => {
+                    Key::Char('y' | 'Y') => {
                         self.mode = Mode::Browse;
+                        if !self.discard_review_matches(&review) {
+                            self.notice = Some("Discard cancelled: reviewed file or index changed · press r to refresh".into());
+                            return Action::Draw;
+                        }
                         match bd_git::discard(&self.root, &target) {
                             Ok(()) => {
                                 self.notice = Some(format!("Discarded {target}"));
@@ -541,13 +546,16 @@ impl SpoolApp {
                 }
             }
             Key::Char('x') if self.pane == Pane::Files => {
-                if let Some(entry) = self.selected_file()
-                    && entry.worktree.is_some()
-                    && entry.worktree != Some(bd_git::ChangeKind::Untracked)
-                {
-                    self.mode = Mode::ConfirmDiscard(entry.path.clone());
+                if let Some(review) = self.current_diff.clone().filter(|diff| {
+                    !self.staged_diff
+                        && self
+                            .selected_file()
+                            .is_some_and(|entry| entry.path == diff.path)
+                        && self.discard_review_matches(diff)
+                }) {
+                    self.mode = Mode::ConfirmDiscard(review);
                 } else {
-                    self.notice = Some("Select a modified tracked file to discard".into());
+                    self.notice = Some("Discard requires a current, reviewable unstaged tracked diff · press r to refresh".into());
                 }
                 Action::Draw
             }
@@ -588,6 +596,55 @@ impl SpoolApp {
             }
             _ => Action::Ignore,
         }
+    }
+
+    /// Verify the visible unstaged review again immediately before a discard.
+    ///
+    /// This prevents accidental edits between review and approval from being
+    /// destroyed. The subsequent Git command is not an atomic compare-and-swap
+    /// with this inspection; concurrent mutation during that command remains
+    /// outside the guarantee.
+    fn discard_review_matches(&self, review: &FileDiff) -> bool {
+        let Some(entry) = self
+            .snapshot
+            .files
+            .iter()
+            .find(|file| file.path == review.path)
+        else {
+            return false;
+        };
+        if review.binary
+            || review.hunks.is_empty()
+            || review.worktree_fingerprint.is_none()
+            || !matches!(
+                entry.worktree,
+                Some(bd_git::ChangeKind::Modified | bd_git::ChangeKind::Deleted)
+            )
+        {
+            return false;
+        }
+        // Older bd-git inspection can report an unavailable disk file as empty.
+        // For a modified (not deleted) file, require metadata to corroborate an
+        // empty fingerprint; refuse unreadable or oversized content masquerading
+        // as an empty file.
+        if entry.worktree == Some(bd_git::ChangeKind::Modified)
+            && review.worktree_fingerprint == Some(bd_git::diff::fingerprint(&[]))
+            && !std::fs::symlink_metadata(self.root.join(&review.path))
+                .is_ok_and(|meta| meta.is_file() && meta.len() == 0)
+        {
+            return false;
+        }
+        let Ok(snapshot) = bd_git::inspect_full(&self.root, 1) else {
+            return false;
+        };
+        if snapshot.status.head != self.snapshot.status.head
+            || snapshot.status.branch != self.snapshot.status.branch
+            || !snapshot.files.iter().any(|file| file == entry)
+        {
+            return false;
+        }
+        bd_git::diff_file(&self.root, &review.path, false, 3)
+            .is_ok_and(|current| current == *review)
     }
 
     fn move_selection(&mut self, delta: isize) {
@@ -642,6 +699,91 @@ mod tests {
                 .unwrap()
                 .success()
         );
+    }
+
+    fn edited_fixture() -> (tempfile::TempDir, SpoolApp) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        git(root, &["init", "-q", "-b", "main"]);
+        fs::write(root.join("tracked.txt"), "base\n").unwrap();
+        git(root, &["add", "tracked.txt"]);
+        git(
+            root,
+            &[
+                "-c",
+                "user.name=Tester",
+                "-c",
+                "user.email=t@example.invalid",
+                "commit",
+                "-qm",
+                "Seed",
+            ],
+        );
+        fs::write(root.join("tracked.txt"), "staged\n").unwrap();
+        git(root, &["add", "tracked.txt"]);
+        fs::write(root.join("tracked.txt"), "reviewed\n").unwrap();
+        let app = SpoolApp::open(
+            root,
+            DiffMode::InPlace,
+            Theme::default(),
+            Depth::TrueColor,
+            false,
+        )
+        .unwrap();
+        (dir, app)
+    }
+
+    #[test]
+    fn discard_requires_explicit_current_unstaged_review() {
+        let (dir, mut app) = edited_fixture();
+        let file = dir.path().join("tracked.txt");
+        assert_eq!(app.handle(Key::Char('s'), 10), Action::Draw);
+        assert!(app.staged_diff);
+        assert_eq!(app.handle(Key::Char('x'), 10), Action::Draw);
+        assert!(matches!(app.mode, Mode::Browse));
+        assert_eq!(app.handle(Key::Char('s'), 10), Action::Draw);
+        assert_eq!(app.handle(Key::Char('x'), 10), Action::Draw);
+        assert!(matches!(app.mode, Mode::ConfirmDiscard(_)));
+        assert_eq!(app.handle(Key::Enter, 10), Action::Ignore);
+        assert_eq!(fs::read_to_string(&file).unwrap(), "reviewed\n");
+        assert_eq!(app.handle(Key::Char('n'), 10), Action::Draw);
+        assert!(matches!(app.mode, Mode::Browse));
+        assert_eq!(app.handle(Key::Char('x'), 10), Action::Draw);
+        assert_eq!(app.handle(Key::Char('y'), 10), Action::Refresh);
+        assert_eq!(fs::read_to_string(&file).unwrap(), "staged\n");
+    }
+
+    #[test]
+    fn discard_refuses_edits_before_or_after_opening_confirmation() {
+        let (dir, mut app) = edited_fixture();
+        let file = dir.path().join("tracked.txt");
+        fs::write(&file, "external before dialog\n").unwrap();
+        assert_eq!(app.handle(Key::Char('x'), 10), Action::Draw);
+        assert!(matches!(app.mode, Mode::Browse));
+        app.refresh();
+        assert_eq!(app.handle(Key::Char('x'), 10), Action::Draw);
+        assert!(matches!(app.mode, Mode::ConfirmDiscard(_)));
+        fs::write(&file, "external after dialog\n").unwrap();
+        assert_eq!(app.handle(Key::Char('y'), 10), Action::Draw);
+        assert!(matches!(app.mode, Mode::Browse));
+        assert!(app.notice.as_deref().unwrap().contains("cancelled"));
+        assert_eq!(
+            fs::read_to_string(&file).unwrap(),
+            "external after dialog\n"
+        );
+    }
+
+    #[test]
+    fn discard_refuses_opaque_binary_and_oversized_disk_content() {
+        let (dir, mut app) = edited_fixture();
+        let file = dir.path().join("tracked.txt");
+        for content in [vec![0, 1, 2], vec![b'x'; 600 * 1024]] {
+            fs::write(&file, &content).unwrap();
+            app.refresh();
+            assert_eq!(app.handle(Key::Char('x'), 10), Action::Draw);
+            assert!(matches!(app.mode, Mode::Browse));
+            assert_eq!(fs::read(&file).unwrap(), content);
+        }
     }
 
     #[test]
