@@ -62,7 +62,26 @@ fn render_header(app: &SpoolApp, canvas: &mut Canvas, area: Rect) {
     let right = if let Some(notice) = &app.notice {
         format!("{notice}  [{}] ", app.diff_mode.label())
     } else {
-        format!("[{}] ", app.diff_mode.label())
+        let state = app
+            .workflow
+            .as_ref()
+            .map(|c| {
+                if let Some(integration) = c.integration {
+                    format!(
+                        "{} · {} conflicts · ",
+                        integration.name(),
+                        c.conflicts.len()
+                    )
+                } else if !c.conflicts.is_empty() {
+                    format!("{} conflicts · ", c.conflicts.len())
+                } else if let Some((ahead, behind)) = c.divergence {
+                    format!("↑{ahead} ↓{behind} · ")
+                } else {
+                    String::new()
+                }
+            })
+            .unwrap_or_default();
+        format!("{state}[{}] ", app.diff_mode.label())
     };
     canvas.status_bar(area, &left, &right, Role::Focus);
 }
@@ -96,7 +115,15 @@ fn render_files(app: &SpoolApp, canvas: &mut Canvas, area: Rect) {
         let focused = app.pane == Pane::Files && abs == sel;
         let s_ch = entry.staged.map_or(' ', |k| k.code());
         let w_ch = entry.worktree.map_or(' ', |k| k.code());
-        let badge = format!("[{s_ch}{w_ch}] ");
+        let conflict = app
+            .workflow
+            .as_ref()
+            .is_some_and(|c| c.conflicts.contains(&entry.path));
+        let badge = if conflict {
+            "[!!] ".to_owned()
+        } else {
+            format!("[{s_ch}{w_ch}] ")
+        };
         let row_rect = Rect::new(inner.x, inner.y + row_i as u16, inner.width, 1);
         if focused {
             canvas.fill(
@@ -237,7 +264,7 @@ enum RenderedDiffRow {
 }
 
 fn flatten_diff(app: &SpoolApp) -> Vec<RenderedDiffRow> {
-    if app.pane == Pane::Commits {
+    if app.pane == Pane::Commits || matches!(app.mode, Mode::InspectStash(_)) {
         let mut rows = Vec::new();
         for diff in &app.commit_diffs {
             rows.push(RenderedDiffRow::FileHeader(format!(
@@ -268,8 +295,16 @@ fn flatten_diff(app: &SpoolApp) -> Vec<RenderedDiffRow> {
     };
     let mut rows = Vec::new();
     for (hi, hunk) in diff.hunks.iter().enumerate() {
-        let selected = !app.staged_diff && hi == app.hunk_idx;
-        let tag = if selected { "  [h: stage hunk]" } else { "" };
+        let selected = hi == app.hunk_idx;
+        let tag = if selected {
+            if app.staged_diff {
+                "  [h: unstage hunk]"
+            } else {
+                "  [h: stage hunk]"
+            }
+        } else {
+            ""
+        };
         rows.push(RenderedDiffRow::HunkHeader(
             format!(
                 "@@ -{},{} +{},{} @@{tag}",
@@ -289,7 +324,9 @@ fn flatten_diff(app: &SpoolApp) -> Vec<RenderedDiffRow> {
 }
 
 fn render_diff(app: &SpoolApp, canvas: &mut Canvas, area: Rect) {
-    let title = if app.pane == Pane::Commits {
+    let title = if let Mode::InspectStash(ref label) = app.mode {
+        format!("Stash: {label}")
+    } else if app.pane == Pane::Commits {
         match app.snapshot.commits.get(app.commit_idx) {
             Some(c) => format!(
                 "Commit {} · {} ({} files)",
@@ -319,14 +356,29 @@ fn render_diff(app: &SpoolApp, canvas: &mut Canvas, area: Rect) {
         area,
         Frame {
             active: false,
-            footer: "J/K scroll · [/] hunk · h stage hunk · d in-place/unified",
+            footer: if app.pane == Pane::Commits || matches!(app.mode, Mode::InspectStash(_)) {
+                "J/K scroll · d in-place/unified"
+            } else if app.staged_diff {
+                "J/K scroll · [/] hunk · h unstage hunk · d in-place/unified"
+            } else {
+                "J/K scroll · [/] hunk · h stage hunk · d in-place/unified"
+            },
             ..Frame::new(&title)
         },
     );
     if inner.is_empty() {
         return;
     }
-    if app.pane != Pane::Commits {
+    if app.pane != Pane::Commits && !matches!(app.mode, Mode::InspectStash(_)) {
+        if let Some(file) = app.selected_file().filter(|f| {
+            app.workflow
+                .as_ref()
+                .is_some_and(|c| c.conflicts.contains(&f.path))
+        }) {
+            canvas.document(inner, &format!("Unresolved conflict: {}\n\n[e] Edit in your configured editor.\n[g] Restore a reviewed Git index side.\n[Space] Stage your resolved file.\n\nOpen Git actions to continue or abort the integration.", file.path), 0);
+            return;
+        }
+
         let Some(diff) = &app.current_diff else {
             canvas.label(
                 inner,
@@ -419,13 +471,27 @@ fn render_footer(app: &SpoolApp, canvas: &mut Canvas, area: Rect) {
         ],
         Mode::ConfirmDiscard(_) => &[("y", "Discard"), ("n/Esc", "Cancel")],
         Mode::Help => &[("Esc/?", "Close help")],
+        Mode::Workflows(_) => &[("↑/↓", "Select"), ("Enter", "Review"), ("Esc", "Cancel")],
+        Mode::ConfirmWorkflow(review, _)
+            if matches!(
+                review.operation(),
+                bd_git::workflow::Operation::ForcePushWithLease
+            ) =>
+        {
+            &[("!", "Rewrite remote history"), ("n/Esc", "Cancel")]
+        }
+        Mode::ConfirmWorkflow(_, _) => &[("y", "Confirm"), ("n/Esc", "Cancel")],
+        Mode::NewTag(_, _) => &[("Type", "Tag name"), ("Enter", "Review"), ("Esc", "Cancel")],
+        Mode::InspectStash(_) => &[("j/k", "Scroll"), ("d", "Diff mode"), ("Esc", "Return")],
         Mode::Browse => &[
             ("Tab", "Pane"),
+            ("g", "Git actions"),
             ("j/k", "Move"),
             ("Space", "Stage"),
             ("d", "Diff mode"),
             ("s", "Staged"),
             ("c", "Commit"),
+            ("e", "Edit"),
             ("/", "Filter"),
             ("?", "Help"),
             ("q", "Quit"),
@@ -451,6 +517,62 @@ fn render_modal(app: &SpoolApp, canvas: &mut Canvas) {
             );
             canvas.dialog("Confirm discard", &body, "y Discard · n/Esc Cancel");
         }
+        Mode::Workflows(menu) => {
+            let area = bd_ui::center(canvas.area(), 76, 17);
+            canvas.region(area, |modal| {
+                let inner = modal.frame(
+                    modal.area(),
+                    Frame {
+                        active: true,
+                        footer: "↑/↓ Select · Enter Review · Esc Cancel",
+                        ..Frame::new("Git actions")
+                    },
+                );
+                let height = usize::from(inner.height);
+                let start = menu.selected.saturating_sub(height.saturating_sub(1));
+                if menu.items.is_empty() {
+                    modal.label(inner, "No operations available for this state", Role::Muted);
+                }
+                for (i, item) in menu.items.iter().enumerate().skip(start).take(height) {
+                    let row = Rect::new(inner.x, inner.y + (i - start) as u16, inner.width, 1);
+                    let role = if i == menu.selected {
+                        Role::Focus
+                    } else {
+                        Role::Body
+                    };
+                    modal.label(row, &item.label, role);
+                }
+                modal.scroll_track(inner, Viewport { offset: start }, menu.items.len());
+            });
+        }
+        Mode::ConfirmWorkflow(review, scroll) => {
+            let area = bd_ui::center(canvas.area(), 88, 15);
+            canvas.region(area, |modal| {
+                let inner = modal.frame(
+                    modal.area(),
+                    Frame {
+                        active: true,
+                        footer: if matches!(
+                            review.operation(),
+                            bd_git::workflow::Operation::ForcePushWithLease
+                        ) {
+                            "! Rewrite remote history · n/Esc Cancel"
+                        } else {
+                            "y Confirm · n/Esc Cancel · j/k Scroll"
+                        },
+                        ..Frame::new(review.title())
+                    },
+                );
+                modal.document(inner, review.details(), *scroll);
+            });
+        }
+        Mode::NewTag(name, _) => {
+            canvas.dialog(
+                "Create local tag",
+                &format!("Tag name:\n\n> {name}_"),
+                "Enter Review · Esc Cancel",
+            );
+        }
         Mode::Help => {
             let body = "# Spool shortcuts\n\
                 - Tab / 1-3: Switch Files, Branches, Commits\n\
@@ -458,10 +580,10 @@ fn render_modal(app: &SpoolApp, canvas: &mut Canvas) {
                 - Space: Stage/unstage file; a/A: Stage/unstage all\n\
                 - d: Toggle In-Place inline diff vs Unified diff\n\
                 - s: Toggle Unstaged vs Staged diff\n\
-                - c: Commit staged changes; n: New branch; x: Discard\n\
+                - c: Commit; n: New branch; g: Git actions; e: Edit; x: Discard\n\
                 - /: Fuzzy filter files; r: Refresh; Ctrl+Z: Suspend; q: Quit";
             canvas.dialog("Help", body, "Esc or ? to close");
         }
-        Mode::Browse | Mode::Filter => {}
+        Mode::Browse | Mode::Filter | Mode::InspectStash(_) => {}
     }
 }

@@ -1,0 +1,72 @@
+#!/usr/bin/env bash
+# Genuine Spool terminal capture over a disposable worktree in private Wayland.
+set -euo pipefail
+root=$(cd "$(dirname "$0")/.." && pwd)
+target=$(realpath -m "${CARGO_TARGET_DIR:-$root/target}")
+if [[ "${1:-}" != --isolated ]]; then
+    (cd "$root" && cargo build --locked)
+    (cd "$root/../bd-desktop" && CARGO_TARGET_DIR="$target" cargo build --locked --example appearance-capture)
+    comp=$(realpath "$root/../bd-compositor/target/debug/bd-compositor")
+    mkdir -p "$root/target"
+    logs=$(mktemp -d "$root/target/spool-visual.XXXXXX")
+    echo "Private visual capture: $logs"
+    exec unshare --user --map-root-user --mount --net --pid --fork --kill-child --mount-proc --propagation private bash -c '
+        set -eu
+        ulimit -c 0
+        mount -t tmpfs -o mode=1777,size=256M tmpfs /tmp
+        mkdir -m1777 /tmp/.X11-unix
+        exec "$1/scripts/visual-smoke" --isolated "$2" "$3" "$4"
+    ' bash "$root" "$target" "$comp" "$logs"
+fi
+test "$$" = 1 && test "$(id -u)" = 0 && test "$(stat -f -c %T /tmp)" = tmpfs
+target=$2 comp=$3 logs=$4
+tmp=$(mktemp -d /tmp/bd-panel-layout-smoke.XXXXXX)
+mkdir -m700 "$tmp"/{home,run,config,cache,data,project}
+cat >"$tmp/inner.sh" <<'INNER'
+set -euo pipefail
+cd "$TMPROOT/project"
+git init -q -b main
+git config user.name "Vesper Fixture"
+git config user.email "fixture@example.invalid"
+git config commit.gpgsign false
+git config core.hooksPath /dev/null
+mkdir src
+cat >src/render.rs <<'RUST'
+fn render(names: &[&str]) {
+    for name in names {
+        println!("Hello, {}!", name);
+    }
+}
+
+fn main() {
+    let names = ["Ada", "Grace"];
+    render(&names);
+}
+RUST
+printf '# Sample project\nA synthetic worktree for Spool.\n' >README.md
+git add .
+git commit -qm 'Start renderer'
+git branch feature/layout
+python3 - <<'PY'
+from pathlib import Path
+p=Path("src/render.rs")
+p.write_text(p.read_text().replace('println!("Hello, {}!", name);','println!("Welcome, {name}!");').replace('["Ada", "Grace"]','["Ada", "Grace", "Linus"]'))
+PY
+printf 'Synthetic release notes.\n' >notes.md
+kwin_wayland --virtual --no-lockscreen --no-global-shortcuts --no-kactivities --socket bd-host --width 1440 --height 900 >"$LOGS/host.log" 2>&1 & host=$!
+for _ in $(seq 1 100);do [[ -S "$XDG_RUNTIME_DIR/bd-host" ]]&&break;kill -0 "$host";sleep .1;done
+test -S "$XDG_RUNTIME_DIR/bd-host"
+WAYLAND_DISPLAY=bd-host "$COMP" --nested --screencopy on --shell-program /usr/bin/sleep --shell-arg 30 >"$LOGS/comp.log" 2>&1 & comp=$!
+for _ in $(seq 1 100);do [[ -S "$XDG_RUNTIME_DIR/bd-dragon-1" ]]&&break;kill -0 "$comp";sleep .1;done
+test -S "$XDG_RUNTIME_DIR/bd-dragon-1"
+# Ensure render.rs is the first changed path so the default view contains the diff.
+mv notes.md z-notes.md
+WAYLAND_DISPLAY=bd-dragon-1 foot --app-id=org.fixture.Spool --title=Spool --font=monospace:size=12 --window-size-chars=122x32 "$APP" "$TMPROOT/project" >"$LOGS/foot.log" 2>&1 & terminal=$!
+sleep 2
+kill -0 "$terminal"
+WAYLAND_DISPLAY=bd-dragon-1 BD_APPEARANCE_CAPTURE=private "$CAPTURE" "$LOGS/spool.png"
+test -s "$LOGS/spool.png"
+kill -0 "$terminal"
+echo "PASS real isolated Spool terminal captured"
+INNER
+env -i PATH=/usr/bin:/bin USER=fixture HOME="$tmp/home" XDG_RUNTIME_DIR="$tmp/run" XDG_CONFIG_HOME="$tmp/config" XDG_CACHE_HOME="$tmp/cache" XDG_DATA_HOME="$tmp/data" GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null DBUS_SYSTEM_BUS_ADDRESS="unix:path=$tmp/no-system-bus" LIBGL_ALWAYS_SOFTWARE=1 QT_QPA_PLATFORM=offscreen TMPROOT="$tmp" LOGS="$logs" COMP="$comp" APP="$target/debug/spool" CAPTURE="$target/debug/examples/appearance-capture" BD_LAYOUT_SMOKE=private timeout -k 2s 40s "$root/../baby-dragon/scripts/private-bus" bash "$tmp/inner.sh"

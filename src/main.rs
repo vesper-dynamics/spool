@@ -90,7 +90,7 @@ fn main() -> ExitCode {
 }
 
 fn run_tui(app: &mut SpoolApp) -> io::Result<u8> {
-    let signals = Signals::install()?;
+    let mut signals = Signals::install()?;
     let protocols = Options {
         mouse: true,
         ..Default::default()
@@ -133,6 +133,39 @@ fn run_tui(app: &mut SpoolApp) -> io::Result<u8> {
                 drop(screen);
                 signals.suspend()?;
                 screen = Screen::with_options(protocols)?;
+                surface = bd_ui::surface::Surface::default();
+                dirty = true;
+            }
+            Action::ExecuteWorkflow | Action::EditFile => {
+                drop(screen);
+                drop(signals);
+                if action == Action::EditFile {
+                    if let Some(path) = app.take_editor_file() {
+                        // A configured executable and whitespace-separated arguments,
+                        // never shell expansion of filenames or editor settings.
+                        let editor = env::var("VISUAL")
+                            .or_else(|_| env::var("EDITOR"))
+                            .unwrap_or_else(|_| "micro".into());
+                        let mut words = editor.split_whitespace();
+                        let result = words.next().map(|program| {
+                            std::process::Command::new(program)
+                                .args(words)
+                                .arg(path)
+                                .status()
+                        });
+                        app.refresh();
+                        app.notice = if matches!(result, Some(Ok(status)) if status.success()) {
+                            Some("Editing complete; review the file before staging".into())
+                        } else {
+                            Some("Editor did not complete; configure VISUAL or EDITOR".into())
+                        };
+                    }
+                } else {
+                    app.execute_pending();
+                }
+                signals = Signals::install()?;
+                screen = Screen::with_options(protocols)?;
+                surface = bd_ui::surface::Surface::default();
                 dirty = true;
             }
             Action::Refresh => {

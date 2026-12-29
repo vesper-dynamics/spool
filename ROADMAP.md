@@ -1,7 +1,12 @@
 # Roadmap
 
-1. **Hunk-level staging:** Stage and unstage individual hunks directly from the diff pane.
-2. **Commit diff inspection:** Display full changed-file lists and in-place diffs when browsing the Commits pane.
-3. **Stash & tag panes:** Inspect, apply, pop, and drop stashes safely with explicit confirmations.
-4. **Remote sync:** Explicit opt-in fetch, pull, and push with progress feedback and clear error reporting.
-5. **Diff syntax highlighting:** Combine language tokenization with in-place token change highlights.
+The ordinary local and configured-remote workflow is implemented: file/hunk
+stage and unstage, commits/amend, branch creation/switch/track/delete, commit
+diff inspection, fetch/fast-forward pull/push, exact-lease rewrite, stashes,
+local tags, merge/rebase/cherry-pick/revert and conflict recovery.
+
+Further work:
+- Interactive rebase ordering, squash/fixup and commit message rewriting.
+- Dedicated remote/config and worktree management; remote tags and deletion.
+- Deeper diff grammar highlighting and faster very large repository views.
+- Physical terminal/multiplexer and live SSH/HTTPS authentication testing.

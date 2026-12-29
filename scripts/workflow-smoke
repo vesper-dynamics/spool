@@ -1,0 +1,148 @@
+#!/usr/bin/env python3
+"""Exercise the actual Spool PTY workflow with a disposable Git repository."""
+import errno
+import fcntl
+import os
+from pathlib import Path
+import pty
+import select
+import signal
+import struct
+import subprocess
+import sys
+import tempfile
+import termios
+import time
+
+
+def check(binary):
+    with tempfile.TemporaryDirectory(prefix="spool-workflow-") as tmp:
+        home = Path(tmp) / "home"
+        root = Path(tmp) / "work"
+        home.mkdir()
+        root.mkdir()
+        env = {
+            "PATH": "/usr/bin:/bin",
+            "HOME": str(home),
+            "XDG_CONFIG_HOME": str(home / "config"),
+            "GIT_CONFIG_GLOBAL": "/dev/null",
+            "GIT_CONFIG_SYSTEM": "/dev/null",
+            "TERM": "xterm-256color",
+            "NO_COLOR": "1",
+            "EDITOR": "true",
+        }
+
+        def git(*args):
+            return subprocess.check_output(["git", *args], cwd=root, env=env, text=True).strip()
+
+        git("init", "-q", "-b", "main")
+        git("config", "user.name", "Fixture")
+        git("config", "user.email", "fixture@example.invalid")
+        git("config", "commit.gpgsign", "false")
+        git("config", "core.hooksPath", "/dev/null")
+        path = root / "note.txt"
+        path.write_text("before\n")
+        git("add", "note.txt")
+        git("commit", "-qm", "Synthetic base")
+        path.write_text("after\n")
+        child, fd = pty.fork()
+        if child == 0:
+            fcntl.ioctl(0, termios.TIOCSWINSZ, struct.pack("HHHH", 32, 120, 0, 0))
+            os.chdir(root)
+            os.execve(binary, [binary, str(root)], env)
+        buffer = bytearray()
+
+        def await_text(text, timeout=5):
+            target = text.encode()
+            deadline = time.monotonic() + timeout
+            while time.monotonic() < deadline:
+                if target in buffer:
+                    buffer.clear()
+                    return
+                ready, _, _ = select.select([fd], [], [], 0.1)
+                if ready:
+                    try:
+                        chunk = os.read(fd, 65536)
+                    except OSError as e:
+                        if e.errno == errno.EIO:
+                            raise AssertionError("Spool exited before " + text) from e
+                        raise
+                    if not chunk:
+                        break
+                    buffer.extend(chunk)
+            raise AssertionError("Missing terminal text: " + text + " / " + repr(buffer[-1500:]))
+
+        def key(value):
+            os.write(fd, value.encode())
+
+        exited = False
+        try:
+            await_text("Spool")
+            key("g")
+            await_text("Stash tracked changes")
+            key("\r")
+            await_text("Stash changes")
+            key("\r")
+            time.sleep(0.2)
+            assert git("stash", "list") == "" and path.read_text() == "after\n"
+            key("n")
+            await_text("Git actions")
+            key("g")
+            await_text("Stash tracked changes")
+            key("\r")
+            await_text("Stash changes")
+            key("y")
+            await_text("Stash changes complete")
+            assert git("stash", "list") and path.read_text() == "before\n"
+            key("g")
+            await_text("Apply stash@{0}")
+            key("\r")
+            await_text("Apply stash")
+            key("y")
+            await_text("Apply stash complete")
+            assert path.read_text() == "after\n" and git("stash", "list")
+            key("e")
+            await_text("Editing complete")
+            assert path.read_text() == "after\n"
+            # Remote sync goes through the same ordinary terminal handoff,
+            # with a local bare repository, never the Internet.
+            bare = Path(tmp) / "remote.git"
+            bare.mkdir()
+            git("-C", str(bare), "init", "--bare", "-q", "-b", "main")
+            git("remote", "add", "origin", str(bare))
+            key("r")
+            time.sleep(.15)
+            key("g")
+            await_text("Push to origin")
+            key("j")
+            key("\r")
+            await_text("Publish main")
+            key("y")
+            await_text("Push complete")
+            assert git("-C", str(bare), "rev-parse", "refs/heads/main") == git("rev-parse", "HEAD")
+            key("q")
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline:
+                result, status = os.waitpid(child, os.WNOHANG)
+                if result:
+                    exited = True
+                    assert os.waitstatus_to_exitcode(status) == 0
+                    break
+                time.sleep(.05)
+            assert exited, "Spool did not exit"
+        finally:
+            if not exited:
+                # This is only the child allocated by pty.fork above.
+                try:
+                    os.kill(child, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                os.waitpid(child, 0)
+            os.close(fd)
+        print("PASS actual PTY menu, cancel, reviewed stash/apply, editor handoff, local push and clean exit")
+
+
+if __name__ == "__main__":
+    if len(sys.argv) != 2:
+        raise SystemExit("Usage: workflow-smoke path-to-built-spool")
+    check(str(Path(sys.argv[1]).resolve(strict=True)))

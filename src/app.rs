@@ -1,7 +1,11 @@
 //! Headless state machine for Spool. Owns pane focus, selection, fuzzy file
 //! filtering, in-place diff state, and explicit `bd-git` actions without any
 //! terminal I/O so every behavior is deterministically unit-testable.
-use bd_git::{FileDiff, FileEntry, RepoSnapshot};
+use crate::workflow::{Choice, Menu};
+use bd_git::{
+    FileDiff, FileEntry, RepoSnapshot,
+    workflow::{Catalog, Operation, Review, catalog, prepare},
+};
 use bd_search::Query;
 use bd_terminal::{Gesture, Key, Mouse};
 use bd_theme::{Depth, Design, Theme};
@@ -80,6 +84,14 @@ pub enum Mode {
     ConfirmDiscard(FileDiff),
     /// Centered keyboard help overlay (`?`).
     Help,
+    /// Reviewed Git command menu.
+    Workflows(Menu),
+    /// Explicit approval for a resolved operation.
+    ConfirmWorkflow(Review, u16),
+    /// New tag name and exact commit ID.
+    NewTag(String, String),
+    /// Read-only stash inspection.
+    InspectStash(String),
 }
 
 /// Result returned to the terminal event loop after processing one key event.
@@ -95,6 +107,10 @@ pub enum Action {
     Suspend,
     /// Ignore event without redrawing.
     Ignore,
+    /// Release terminal ownership and execute the approved Git operation.
+    ExecuteWorkflow,
+    /// Release the terminal and open the explicitly selected file in the editor.
+    EditFile,
 }
 
 /// Complete headless state for one Spool terminal session.
@@ -103,6 +119,10 @@ pub struct SpoolApp {
     pub root: PathBuf,
     /// Most recent `gix` repository snapshot.
     pub snapshot: RepoSnapshot,
+    /// Local workflow state; absence means the read failed, not clean.
+    pub workflow: Option<Catalog>,
+    pending_workflow: Option<Review>,
+    pending_editor: Option<String>,
     /// Currently focused left pane.
     pub pane: Pane,
     /// Active input or modal mode.
@@ -151,9 +171,13 @@ impl SpoolApp {
             .canonicalize()
             .map_err(|_| bd_git::Error::Open)?;
         let snapshot = bd_git::inspect_full(&root, 80)?;
+        let workflow = catalog(&root).ok();
         let mut app = Self {
             root,
             snapshot,
+            workflow,
+            pending_workflow: None,
+            pending_editor: None,
             pane: Pane::Files,
             mode: Mode::Browse,
             diff_mode,
@@ -171,6 +195,7 @@ impl SpoolApp {
             depth,
             monochrome,
         };
+        app.include_conflicts();
         app.reload_diff();
         Ok(app)
     }
@@ -210,9 +235,11 @@ impl SpoolApp {
     /// Refresh the repository snapshot from `bd-git` while preserving selection where possible.
     pub fn refresh(&mut self) {
         let prior_path = self.selected_file().map(|f| f.path.clone());
+        self.workflow = catalog(&self.root).ok();
         match bd_git::inspect_full(&self.root, 80) {
             Ok(snap) => {
                 self.snapshot = snap;
+                self.include_conflicts();
                 let files = self.visible_files();
                 if let Some(prev) = prior_path
                     && let Some(pos) = files.iter().position(|f| f.path == prev)
@@ -230,9 +257,59 @@ impl SpoolApp {
                 self.reload_diff();
             }
             Err(_) => {
+                self.include_conflicts();
                 self.notice = Some("Failed to refresh Git snapshot".into());
             }
         }
+    }
+
+    fn include_conflicts(&mut self) {
+        if let Some(c) = &self.workflow {
+            for path in &c.conflicts {
+                if !self.snapshot.files.iter().any(|f| &f.path == path) {
+                    self.snapshot.files.push(FileEntry {
+                        path: path.clone(),
+                        staged: None,
+                        worktree: Some(bd_git::ChangeKind::Modified),
+                    });
+                }
+            }
+        }
+    }
+
+    fn prepare_workflow(&mut self, operation: Operation) -> Action {
+        match prepare(&self.root, operation) {
+            Ok(review) => self.mode = Mode::ConfirmWorkflow(review, 0),
+            Err(_) => {
+                self.mode = Mode::Browse;
+                self.notice =
+                    Some("Action unavailable: check worktree, conflicts, and target".into());
+            }
+        }
+        Action::Draw
+    }
+
+    /// Execute a separately confirmed, single-use operation. Main releases
+    /// the terminal and signal lease first so normal Git auth/progress works.
+    pub fn execute_pending(&mut self) {
+        let Some(review) = self.pending_workflow.take() else {
+            return;
+        };
+        let title = review.title().to_owned();
+        let result = review.execute();
+        self.refresh();
+        self.notice = Some(match result {
+            Ok(()) => format!("{title} complete"),
+            Err(bd_git::Error::Stale) => "Action cancelled: reviewed repository changed".into(),
+            Err(_) => format!("{title} did not complete; check Git output and conflicts"),
+        });
+    }
+
+    /// Take the explicitly selected editor path once, revalidating its root.
+    pub fn take_editor_file(&mut self) -> Option<PathBuf> {
+        self.pending_editor
+            .take()
+            .and_then(|path| bd_git::editable_file(&self.root, &path).ok())
     }
 
     /// Recompute the in-place diff for the currently selected file or commit.
@@ -284,6 +361,104 @@ impl SpoolApp {
         }
 
         match &mut self.mode {
+            Mode::Workflows(menu) => {
+                match key {
+                    Key::Esc | Key::Char('q') => self.mode = Mode::Browse,
+                    Key::Down | Key::Char('j') => menu.move_by(1),
+                    Key::Up | Key::Char('k') => menu.move_by(-1),
+                    Key::PageDown => menu.move_by(5),
+                    Key::PageUp => menu.move_by(-5),
+                    Key::Enter => {
+                        let Some(item) = menu.items.get(menu.selected).cloned() else {
+                            return Action::Ignore;
+                        };
+                        match item.choice {
+                            Choice::Run(op) => return self.prepare_workflow(op),
+                            Choice::NewTag(id) => self.mode = Mode::NewTag(String::new(), id),
+                            Choice::Inspect(stash) => {
+                                match bd_git::diff_commit(&self.root, &stash.id, 3) {
+                                    Ok(diffs) => {
+                                        self.commit_diffs = diffs;
+                                        self.diff_scroll = 0;
+                                        self.mode = Mode::InspectStash(format!(
+                                            "{}: {}",
+                                            stash.selector, stash.summary
+                                        ));
+                                    }
+                                    Err(_) => self.notice = Some("Could not inspect stash".into()),
+                                }
+                            }
+                        }
+                    }
+                    _ => return Action::Ignore,
+                }
+                return Action::Draw;
+            }
+            Mode::ConfirmWorkflow(review, scroll) => {
+                match key {
+                    Key::Char(ch)
+                        if (ch == '!'
+                            && matches!(review.operation(), Operation::ForcePushWithLease))
+                            || (matches!(ch, 'y' | 'Y')
+                                && !matches!(
+                                    review.operation(),
+                                    Operation::ForcePushWithLease
+                                )) =>
+                    {
+                        self.pending_workflow = Some(review.clone());
+                        self.mode = Mode::Browse;
+                        return Action::ExecuteWorkflow;
+                    }
+                    Key::Esc | Key::Char('n' | 'N') => self.mode = Mode::Browse,
+                    Key::Down | Key::Char('j') => *scroll = scroll.saturating_add(1),
+                    Key::Up | Key::Char('k') => *scroll = scroll.saturating_sub(1),
+                    _ => return Action::Ignore,
+                }
+                return Action::Draw;
+            }
+            Mode::NewTag(name, commit) => {
+                match key {
+                    Key::Esc => self.mode = Mode::Browse,
+                    Key::Enter => {
+                        let op = Operation::TagCreate {
+                            name: name.clone(),
+                            commit: commit.clone(),
+                        };
+                        return self.prepare_workflow(op);
+                    }
+                    Key::Backspace => {
+                        name.pop();
+                    }
+                    Key::Char(ch) if !ch.is_control() && !ch.is_whitespace() && name.len() < 96 => {
+                        name.push(ch)
+                    }
+                    _ => return Action::Ignore,
+                }
+                return Action::Draw;
+            }
+            Mode::InspectStash(_) => {
+                match key {
+                    Key::Esc | Key::Char('q') => {
+                        self.mode = Mode::Browse;
+                        self.reload_diff();
+                    }
+                    Key::Down | Key::Char('j') => {
+                        self.diff_scroll = self.diff_scroll.saturating_add(1)
+                    }
+                    Key::Up | Key::Char('k') => {
+                        self.diff_scroll = self.diff_scroll.saturating_sub(1)
+                    }
+                    Key::PageDown | Key::Char('J') => {
+                        self.diff_scroll = self.diff_scroll.saturating_add(page)
+                    }
+                    Key::PageUp | Key::Char('K') => {
+                        self.diff_scroll = self.diff_scroll.saturating_sub(page)
+                    }
+                    Key::Char('d') => self.diff_mode = self.diff_mode.toggle(),
+                    _ => return Action::Ignore,
+                }
+                return Action::Draw;
+            }
             Mode::Help => {
                 if matches!(key, Key::Esc | Key::Char('?' | 'q') | Key::Enter) {
                     self.mode = Mode::Browse;
@@ -419,6 +594,26 @@ impl SpoolApp {
                 Action::Draw
             }
             Key::Char('r') => Action::Refresh,
+            Key::Char('e') if self.pane == Pane::Files => {
+                if let Some(path) = self.selected_file().map(|f| f.path.clone())
+                    && bd_git::editable_file(&self.root, &path).is_ok()
+                {
+                    self.pending_editor = Some(path);
+                    Action::EditFile
+                } else {
+                    self.notice = Some("Select a regular worktree file to edit".into());
+                    Action::Draw
+                }
+            }
+            Key::Char('g') => {
+                self.workflow = catalog(&self.root).ok();
+                if let Some(state) = &self.workflow {
+                    self.mode = Mode::Workflows(Menu::new(self, state));
+                } else {
+                    self.notice = Some("Could not read Git workflows".into());
+                }
+                Action::Draw
+            }
             Key::Tab => {
                 self.pane = self.pane.next();
                 self.reload_diff();
@@ -456,26 +651,33 @@ impl SpoolApp {
                 Action::Draw
             }
             Key::Char('h') if self.pane == Pane::Files => {
-                if self.staged_diff {
-                    self.notice = Some("Switch to unstaged diff (s) to stage a hunk".into());
-                    return Action::Draw;
-                }
                 let Some(diff) = self.current_diff.clone() else {
                     return Action::Ignore;
                 };
-                match bd_git::stage_hunk(&self.root, &diff, self.hunk_idx) {
+                let staged = self.staged_diff;
+                let result = if staged {
+                    bd_git::unstage_hunk(&self.root, &diff, self.hunk_idx, 3)
+                } else if bd_git::diff_file(&self.root, &diff.path, false, 3).as_ref() != Ok(&diff)
+                {
+                    Err(bd_git::Error::Stale)
+                } else {
+                    bd_git::stage_hunk(&self.root, &diff, self.hunk_idx)
+                };
+                match result {
                     Ok(()) => {
-                        self.notice = Some(format!("Staged hunk #{}", self.hunk_idx + 1));
+                        self.notice = Some(format!(
+                            "{} hunk #{}",
+                            if staged { "Unstaged" } else { "Staged" },
+                            self.hunk_idx + 1
+                        ));
                         Action::Refresh
                     }
                     Err(bd_git::Error::Stale) => {
-                        self.notice = Some(
-                            "File changed on disk while reviewing · press r to refresh".into(),
-                        );
+                        self.notice = Some("Reviewed diff changed · press r to refresh".into());
                         Action::Draw
                     }
                     Err(_) => {
-                        self.notice = Some("Could not stage selected hunk".into());
+                        self.notice = Some("Could not apply selected hunk".into());
                         Action::Draw
                     }
                 }
@@ -528,6 +730,19 @@ impl SpoolApp {
                 }
             },
             Key::Char(' ') if self.pane == Pane::Files => {
+                if let Some(path) = self.selected_file().map(|f| f.path.clone())
+                    && self
+                        .workflow
+                        .as_ref()
+                        .is_some_and(|c| c.conflicts.contains(&path))
+                {
+                    self.notice = Some(match bd_git::stage(&self.root, &path) {
+                        Ok(()) => format!("Marked {path} resolved"),
+                        Err(_) => format!("Could not stage {path}"),
+                    });
+                    return Action::Refresh;
+                }
+
                 let Some(entry) = self.selected_file() else {
                     return Action::Ignore;
                 };
@@ -841,5 +1056,125 @@ mod tests {
         assert_eq!(app.handle(Key::Char(' '), 10), Action::Refresh);
         app.refresh();
         assert_eq!(app.snapshot.status.staged, 1);
+    }
+    #[test]
+    fn workflow_menu_requires_y_and_preserves_reviewed_state() {
+        let (folder, mut app) = edited_fixture();
+        // Select stash from the visible menu without relying on its position.
+        assert_eq!(app.handle(Key::Char('g'), 10), Action::Draw);
+        let Mode::Workflows(ref mut menu) = app.mode else {
+            panic!("missing Git menu");
+        };
+        menu.selected = menu
+            .items
+            .iter()
+            .position(|i| matches!(i.choice, Choice::Run(Operation::StashSave)))
+            .unwrap();
+        assert_eq!(app.handle(Key::Enter, 10), Action::Draw);
+        assert!(matches!(app.mode, Mode::ConfirmWorkflow(_, _)));
+        assert_eq!(app.handle(Key::Enter, 10), Action::Ignore);
+        assert_eq!(app.handle(Key::Char('n'), 10), Action::Draw);
+        assert!(
+            bd_git::workflow::catalog(folder.path())
+                .unwrap()
+                .stashes
+                .is_empty()
+        );
+        app.handle(Key::Char('g'), 10);
+        let Mode::Workflows(ref mut menu) = app.mode else {
+            panic!("missing Git menu");
+        };
+        menu.selected = menu
+            .items
+            .iter()
+            .position(|i| matches!(i.choice, Choice::Run(Operation::StashSave)))
+            .unwrap();
+        app.handle(Key::Enter, 10);
+        assert_eq!(app.handle(Key::Char('y'), 10), Action::ExecuteWorkflow);
+        // Confirmation still doesn't execute until terminal handoff.
+        assert!(
+            bd_git::workflow::catalog(folder.path())
+                .unwrap()
+                .stashes
+                .is_empty()
+        );
+        app.execute_pending();
+        assert_eq!(
+            bd_git::workflow::catalog(folder.path())
+                .unwrap()
+                .stashes
+                .len(),
+            1
+        );
+    }
+    #[test]
+    fn conflict_is_visible_and_can_be_explicitly_resolved() {
+        let (dir, _) = edited_fixture();
+        let root = dir.path();
+        git(root, &["config", "user.name", "Tester"]);
+        git(root, &["config", "user.email", "t@example.invalid"]);
+        git(root, &["config", "commit.gpgsign", "false"]);
+        git(root, &["reset", "--hard", "HEAD"]);
+        git(root, &["switch", "-qc", "topic"]);
+        fs::write(root.join("tracked.txt"), "topic\n").unwrap();
+        git(root, &["add", "tracked.txt"]);
+        git(root, &["commit", "-qm", "Topic"]);
+        git(root, &["switch", "-q", "main"]);
+        fs::write(root.join("tracked.txt"), "main\n").unwrap();
+        git(root, &["add", "tracked.txt"]);
+        git(root, &["commit", "-qm", "Main"]);
+        let review = prepare(root, Operation::Merge("topic".into())).unwrap();
+        assert_eq!(review.execute(), Err(bd_git::Error::Command));
+        // Reopening a conflicted repository must not confuse it with a clean tree.
+        let mut app = SpoolApp::open(
+            root,
+            DiffMode::InPlace,
+            Theme::default(),
+            Depth::TrueColor,
+            false,
+        )
+        .unwrap();
+        assert_eq!(app.workflow.as_ref().unwrap().conflicts, ["tracked.txt"]);
+        assert_eq!(app.selected_file().unwrap().path, "tracked.txt");
+        app.handle(Key::Char('g'), 10);
+        let Mode::Workflows(ref mut menu) = app.mode else {
+            panic!("missing conflict menu");
+        };
+        menu.selected = menu
+            .items
+            .iter()
+            .position(|i| {
+                matches!(
+                    i.choice,
+                    Choice::Run(Operation::Resolve {
+                        side: bd_git::workflow::ConflictSide::Theirs,
+                        ..
+                    })
+                )
+            })
+            .unwrap();
+        app.handle(Key::Enter, 10);
+        assert_eq!(app.handle(Key::Char('y'), 10), Action::ExecuteWorkflow);
+        app.execute_pending();
+        assert_eq!(
+            fs::read_to_string(root.join("tracked.txt")).unwrap(),
+            "topic\n"
+        );
+        assert_eq!(app.handle(Key::Char(' '), 10), Action::Refresh);
+        app.refresh();
+        assert!(app.workflow.as_ref().unwrap().conflicts.is_empty());
+        app.handle(Key::Char('g'), 10);
+        let Mode::Workflows(ref mut menu) = app.mode else {
+            panic!("missing continuation menu");
+        };
+        menu.selected = menu
+            .items
+            .iter()
+            .position(|i| matches!(i.choice, Choice::Run(Operation::Continue)))
+            .unwrap();
+        app.handle(Key::Enter, 10);
+        assert_eq!(app.handle(Key::Char('y'), 10), Action::ExecuteWorkflow);
+        app.execute_pending();
+        assert!(app.workflow.as_ref().unwrap().integration.is_none());
     }
 }
