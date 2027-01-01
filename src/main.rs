@@ -12,7 +12,7 @@ const USAGE: &str = "spool [--mode in-place|unified] [--theme NAME] [REPO_PATH]"
 fn main() -> ExitCode {
     let mut args = env::args().skip(1);
     let mut mode = DiffMode::InPlace;
-    let mut theme = Theme::default();
+    let mut explicit_theme: Option<Theme> = None;
     let mut path: Option<PathBuf> = None;
 
     while let Some(arg) = args.next() {
@@ -36,7 +36,7 @@ fn main() -> ExitCode {
                 }
             },
             "--theme" => match args.next().and_then(|s| s.parse::<Theme>().ok()) {
-                Some(parsed) => theme = parsed,
+                Some(parsed) => explicit_theme = Some(parsed),
                 None => {
                     eprintln!("spool: unknown theme");
                     return ExitCode::from(2);
@@ -66,7 +66,8 @@ fn main() -> ExitCode {
         256 => Depth::Indexed,
         _ => Depth::TrueColor,
     };
-    let monochrome = env::var_os("NO_COLOR").is_some();
+    let monochrome = bd_theme::no_color();
+    let theme = bd_ui::resolve_user_theme(explicit_theme, monochrome);
 
     let mut app = match SpoolApp::open(&root, mode, theme, depth, monochrome) {
         Ok(app) => app,
