@@ -9,5 +9,5 @@ Follow the [shared rules](../baby-dragon/AGENTS.md). [HANDOFF.md](HANDOFF.md) sa
 **Rules here**
 
 - `src/app.rs` (state) and `src/view.rs` (drawing) never touch terminal I/O.
-- Git inspection, diffs and validated mutations stay in bd-git, shared with Synweft.
+- Git inspection, diffs and validated mutations stay in bd-git, shared with bd-vcs.
 - `src/main.rs` owns the screen and signals: suspend, resize, termination and clean restoration.

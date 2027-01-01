@@ -2,7 +2,7 @@
 
 <img align="right" src="assets/repo-mark.svg" alt="Spool repository mark: Git branch paths and revision nodes" width="96" height="96">
 
-**A fast terminal Git workspace with token-level inline diffs.** Browse files, branches and commits without leaving your terminal; stage a file or hunk, review what changed, commit, synchronize remotes and manage local history when ready. Built in Rust on the same Git engine as Synweft.
+**A fast terminal Git workspace with token-level inline diffs.** Browse files, branches and commits without leaving your terminal; stage a file or hunk, review what changed, commit, synchronize remotes and manage local history when ready. Built in Rust on the same Git engine as bd-vcs.
 
 [Build & run](#quick-start) · [Checks](scripts/check) · [Development checkpoint](HANDOFF.md) · [Baby Dragon](https://github.com/vesper-dynamics/baby-dragon)
 
@@ -17,7 +17,7 @@
 ## Why Spool
 
 - **In-place inline diffs by default (GitComet / difftastic style):** Instead of showing every edited line twice as separate `-` and `+` rows, Spool pairs modified lines and highlights the exact removed and inserted code tokens **in place** on a single line. Press `d` anytime to toggle classic unified `-`/`+` view.
-- **Shared Git core with Synweft:** All `gix` inspection, token-level diffing, and validated Git operations live in [`bd-git`](https://github.com/vesper-dynamics/bd-git/blob/main/README.md) so terminal (`spool`) and desktop (`synweft`) views use the same Git inspection and action contracts.
+- **Shared Git core with bd-vcs:** All `gix` inspection, token-level diffing, and validated Git operations live in [`bd-git`](https://github.com/vesper-dynamics/bd-git/blob/main/README.md) so terminal (`spool`) and desktop (`bd-vcs`) views use the same Git inspection and action contracts.
 - **Seamless terminal handoff:** Uses `bd-terminal` (`Screen` + `Signals`) and `bd-ui`'s incremental cell diffing—preserving scrollback, restoring raw/alternate-screen modes on exit or `SIGTERM`, and handling `Ctrl+Z` suspend/resume cleanly inside `weft`, Bash, or tmux.
 - **Zero-unsafe, offline-first:** No network until an explicitly reviewed Git sync action, no background daemon, and headless-testable UI state.
 
