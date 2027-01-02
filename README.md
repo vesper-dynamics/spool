@@ -6,7 +6,7 @@
 
 [Build & run](#quick-start) · [Checks](scripts/check) · [Development checkpoint](HANDOFF.md) · [Baby Dragon](https://github.com/vesper-dynamics/baby-dragon)
 
-**Status:** `0.5.0-dev` · Pure Rust · `#![forbid(unsafe_code)]` · `#![deny(missing_docs)]`
+**Status:** `0.5.0` · Pure Rust · `#![forbid(unsafe_code)]` · `#![deny(missing_docs)]`
 
 ![Spool showing changes in a sample renderer](assets/screenshots/main.png)
 

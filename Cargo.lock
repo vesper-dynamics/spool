@@ -28,14 +28,14 @@ dependencies = [
 
 [[package]]
 name = "bd-git"
-version = "0.5.0-dev"
+version = "0.5.0"
 dependencies = [
  "gix",
 ]
 
 [[package]]
 name = "bd-search"
-version = "0.5.0-dev"
+version = "0.5.0"
 dependencies = [
  "nucleo-matcher",
  "regex",
@@ -44,7 +44,7 @@ dependencies = [
 
 [[package]]
 name = "bd-terminal"
-version = "0.5.0-dev"
+version = "0.5.0"
 dependencies = [
  "nix",
  "rustix",
@@ -52,7 +52,7 @@ dependencies = [
 
 [[package]]
 name = "bd-theme"
-version = "0.5.0-dev"
+version = "0.5.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -60,7 +60,7 @@ dependencies = [
 
 [[package]]
 name = "bd-ui"
-version = "0.5.0-dev"
+version = "0.5.0"
 dependencies = [
  "bd-search",
  "bd-theme",
@@ -1748,7 +1748,7 @@ checksum = "3244542535d5de959d90ec55d1b5ff0fd2bb7b1310223907d5f11932847f7b59"
 
 [[package]]
 name = "spool"
-version = "0.5.0-dev"
+version = "0.5.0"
 dependencies = [
  "bd-git",
  "bd-search",
