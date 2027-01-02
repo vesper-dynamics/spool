@@ -56,7 +56,7 @@ printf 'Synthetic release notes.\n' >notes.md
 kwin_wayland --virtual --no-lockscreen --no-global-shortcuts --no-kactivities --socket bd-host --width 1440 --height 900 >"$LOGS/host.log" 2>&1 & host=$!
 for _ in $(seq 1 100);do [[ -S "$XDG_RUNTIME_DIR/bd-host" ]]&&break;kill -0 "$host";sleep .1;done
 test -S "$XDG_RUNTIME_DIR/bd-host"
-WAYLAND_DISPLAY=bd-host "$COMP" --nested --screencopy on --shell-program /usr/bin/sleep --shell-arg 30 >"$LOGS/comp.log" 2>&1 & comp=$!
+WAYLAND_DISPLAY=bd-host "${COMP//bd-compositor/bd-session}" "$COMP" --nested --screencopy on --shell-program /usr/bin/sleep --shell-arg 30 >"$LOGS/comp.log" 2>&1 & comp=$!
 for _ in $(seq 1 100);do [[ -S "$XDG_RUNTIME_DIR/bd-dragon-1" ]]&&break;kill -0 "$comp";sleep .1;done
 test -S "$XDG_RUNTIME_DIR/bd-dragon-1"
 # Ensure render.rs is the first changed path so the default view contains the diff.
