@@ -3,7 +3,7 @@
 //! terminal I/O so every behavior is deterministically unit-testable.
 use crate::workflow::{Choice, Menu};
 use bd_git::{
-    FileDiff, FileEntry, RepoSnapshot,
+    Comparison, FileDiff, FileEntry, Snapshot,
     workflow::{Catalog, Operation, Review, catalog, prepare},
 };
 use bd_search::Query;
@@ -118,7 +118,7 @@ pub struct SpoolApp {
     /// Validated local Git worktree root.
     pub root: PathBuf,
     /// Most recent `gix` repository snapshot.
-    pub snapshot: RepoSnapshot,
+    pub snapshot: Snapshot,
     /// Local workflow state; absence means the read failed, not clean.
     pub workflow: Option<Catalog>,
     pending_workflow: Option<Review>,
@@ -167,7 +167,7 @@ impl SpoolApp {
             .as_ref()
             .canonicalize()
             .map_err(|_| bd_git::Error::Open)?;
-        let snapshot = bd_git::inspect_full(&root, 80)?;
+        let snapshot = bd_git::inspect(&root, 80)?;
         let workflow = catalog(&root).ok();
         let mut app = Self {
             root,
@@ -228,7 +228,7 @@ impl SpoolApp {
     pub fn refresh(&mut self) {
         let prior_path = self.selected_file().map(|f| f.path.clone());
         self.workflow = catalog(&self.root).ok();
-        match bd_git::inspect_full(&self.root, 80) {
+        match bd_git::inspect(&self.root, 80) {
             Ok(snap) => {
                 self.snapshot = snap;
                 self.include_conflicts();
@@ -329,7 +329,12 @@ impl SpoolApp {
             entry.worktree.is_none() && entry.staged.is_some()
         };
         self.staged_diff = use_staged;
-        self.current_diff = bd_git::diff_file(&self.root, &path, use_staged, 3).ok();
+        let comparison = if use_staged {
+            Comparison::Staged
+        } else {
+            Comparison::Worktree
+        };
+        self.current_diff = bd_git::diff_file(&self.root, &path, comparison, 3).ok();
     }
 
     /// Process one decoded terminal key/mouse event and return the next [`Action`].
@@ -648,8 +653,10 @@ impl SpoolApp {
                 };
                 let staged = self.staged_diff;
                 let result = if staged {
-                    bd_git::unstage_hunk(&self.root, &diff, self.hunk_idx, 3)
-                } else if bd_git::diff_file(&self.root, &diff.path, false, 3).as_ref() != Ok(&diff)
+                    bd_git::unstage_hunk(&self.root, &diff, self.hunk_idx)
+                } else if bd_git::diff_file(&self.root, &diff.path, Comparison::Worktree, 3)
+                    .as_ref()
+                    != Ok(&diff)
                 {
                     Err(bd_git::Error::Stale)
                 } else {
@@ -835,13 +842,13 @@ impl SpoolApp {
         // empty fingerprint; refuse unreadable or oversized content masquerading
         // as an empty file.
         if entry.worktree == Some(bd_git::ChangeKind::Modified)
-            && review.worktree_fingerprint == Some(bd_git::diff::fingerprint(&[]))
+            && review.worktree_fingerprint == Some(bd_git::Fingerprint::of(&[]))
             && !std::fs::symlink_metadata(self.root.join(&review.path))
                 .is_ok_and(|meta| meta.is_file() && meta.len() == 0)
         {
             return false;
         }
-        let Ok(snapshot) = bd_git::inspect_full(&self.root, 1) else {
+        let Ok(snapshot) = bd_git::inspect(&self.root, 1) else {
             return false;
         };
         if snapshot.status.head != self.snapshot.status.head
@@ -850,7 +857,7 @@ impl SpoolApp {
         {
             return false;
         }
-        bd_git::diff_file(&self.root, &review.path, false, 3)
+        bd_git::diff_file(&self.root, &review.path, Comparison::Worktree, 3)
             .is_ok_and(|current| current == *review)
     }
 
