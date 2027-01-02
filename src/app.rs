@@ -94,7 +94,7 @@ pub enum Mode {
     InspectStash(String),
 }
 
-/// Result returned to the terminal event loop after processing one key event.
+/// Result returned to the terminal adapter after processing one key event.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Action {
     /// Redraw the current frame.
@@ -151,10 +151,8 @@ pub struct SpoolApp {
     pub notice: Option<String>,
     /// Resolved color theme.
     pub theme: Theme,
-    /// Terminal color capability depth.
+    /// Terminal color depth; monochrome under `NO_COLOR`.
     pub depth: Depth,
-    /// Monochrome / `NO_COLOR` flag.
-    pub monochrome: bool,
 }
 
 impl SpoolApp {
@@ -164,7 +162,6 @@ impl SpoolApp {
         diff_mode: DiffMode,
         theme: Theme,
         depth: Depth,
-        monochrome: bool,
     ) -> Result<Self, bd_git::Error> {
         let root = root
             .as_ref()
@@ -193,7 +190,6 @@ impl SpoolApp {
             notice: None,
             theme,
             depth,
-            monochrome,
         };
         app.include_conflicts();
         app.reload_diff();
@@ -202,11 +198,7 @@ impl SpoolApp {
 
     /// Resolve the `bd-theme::Design` snapshot for `bd-ui::Canvas`.
     pub fn design(&self) -> Design {
-        Design::from(self.theme.resolve(self.monochrome)).resolve(if self.monochrome {
-            Depth::Mono
-        } else {
-            self.depth
-        })
+        self.theme.design(self.depth)
     }
 
     /// Return files matching the active `bd-search` filter query.
@@ -937,14 +929,8 @@ mod tests {
         fs::write(root.join("tracked.txt"), "staged\n").unwrap();
         git(root, &["add", "tracked.txt"]);
         fs::write(root.join("tracked.txt"), "reviewed\n").unwrap();
-        let app = SpoolApp::open(
-            root,
-            DiffMode::InPlace,
-            Theme::default(),
-            Depth::TrueColor,
-            false,
-        )
-        .unwrap();
+        let app =
+            SpoolApp::open(root, DiffMode::InPlace, Theme::default(), Depth::TrueColor).unwrap();
         (dir, app)
     }
 
@@ -1030,19 +1016,13 @@ mod tests {
         )
         .unwrap();
 
-        let mut app = SpoolApp::open(
-            root,
-            DiffMode::InPlace,
-            Theme::default(),
-            Depth::TrueColor,
-            false,
-        )
-        .unwrap();
+        let mut app =
+            SpoolApp::open(root, DiffMode::InPlace, Theme::default(), Depth::TrueColor).unwrap();
         assert_eq!(app.visible_files().len(), 1);
         assert!(app.current_diff.is_some());
 
         // Render full 100x30 canvas headlessly in both InPlace and Unified modes.
-        let mut canvas = bd_ui::Canvas::styled(100, 30, app.design());
+        let mut canvas = bd_ui::Canvas::new(100, 30, app.design());
         crate::view::render(&app, &mut canvas);
         let rows = canvas.finish().plain_rows();
         assert!(rows.iter().any(|r| r.contains("IN-PLACE")));
@@ -1126,14 +1106,8 @@ mod tests {
         let review = prepare(root, Operation::Merge("topic".into())).unwrap();
         assert_eq!(review.execute(), Err(bd_git::Error::Command));
         // Reopening a conflicted repository must not confuse it with a clean tree.
-        let mut app = SpoolApp::open(
-            root,
-            DiffMode::InPlace,
-            Theme::default(),
-            Depth::TrueColor,
-            false,
-        )
-        .unwrap();
+        let mut app =
+            SpoolApp::open(root, DiffMode::InPlace, Theme::default(), Depth::TrueColor).unwrap();
         assert_eq!(app.workflow.as_ref().unwrap().conflicts, ["tracked.txt"]);
         assert_eq!(app.selected_file().unwrap().path, "tracked.txt");
         app.handle(Key::Char('g'), 10);

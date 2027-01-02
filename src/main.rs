@@ -1,9 +1,10 @@
-//! Spool CLI entry point owning `bd-terminal` screen lease and POSIX signals.
+//! Spool CLI entry point and its adapter to the shared terminal runner.
 use bd_terminal::{
-    Options, Screen,
-    signals::{Signal, Signals},
+    Capabilities, Event, Options,
+    runner::{self, Flow, Interactive},
 };
 use bd_theme::{Depth, Theme};
+use bd_ui::surface::{self, Surface};
 use spool::{Action, DiffMode, SpoolApp, view};
 use std::{env, io, path::PathBuf, process::ExitCode};
 
@@ -60,16 +61,10 @@ fn main() -> ExitCode {
         }
     };
 
-    let depth = match bd_terminal::Capabilities::detect().colors {
-        0 => Depth::Mono,
-        16 => Depth::Ansi16,
-        256 => Depth::Indexed,
-        _ => Depth::TrueColor,
-    };
-    let monochrome = bd_theme::no_color();
-    let theme = bd_ui::resolve_user_theme(explicit_theme, monochrome);
+    let depth = Depth::from_colors(Capabilities::detect().colors);
+    let theme = bd_ui::resolve_user_theme(explicit_theme, bd_theme::no_color());
 
-    let mut app = match SpoolApp::open(&root, mode, theme, depth, monochrome) {
+    let app = match SpoolApp::open(&root, mode, theme, depth) {
         Ok(app) => app,
         Err(_) => {
             eprintln!(
@@ -80,9 +75,17 @@ fn main() -> ExitCode {
         }
     };
 
-    match run_tui(&mut app) {
-        Ok(0) => ExitCode::SUCCESS,
-        Ok(code) => ExitCode::from(code),
+    let mut ui = Ui {
+        app,
+        surface: Surface::default(),
+        edit: false,
+    };
+    let options = Options {
+        mouse: true,
+        ..Default::default()
+    };
+    match runner::run(&mut ui, options) {
+        Ok(exit) => exit.code().into(),
         Err(err) => {
             eprintln!("spool: {err}");
             ExitCode::FAILURE
@@ -90,91 +93,66 @@ fn main() -> ExitCode {
     }
 }
 
-fn run_tui(app: &mut SpoolApp) -> io::Result<u8> {
-    let mut signals = Signals::install()?;
-    let protocols = Options {
-        mouse: true,
-        ..Default::default()
-    };
-    let mut screen = Screen::with_options(protocols)?;
-    let mut surface = bd_ui::surface::Surface::default();
-    let mut last = (0, 0);
-    let mut dirty = true;
+/// The application, its cells and which foreground work it asked for.
+struct Ui {
+    app: SpoolApp,
+    surface: Surface,
+    edit: bool,
+}
 
-    loop {
-        let physical = screen.size();
-        let size = if physical.0.saturating_mul(physical.1) > bd_ui::surface::CELLS {
-            (physical.0.min(360), physical.1.min(120))
-        } else {
-            physical
+impl Interactive for Ui {
+    fn render(&mut self, size: (usize, usize)) -> io::Result<&[String]> {
+        let app = &self.app;
+        let frame = self
+            .surface
+            .draw(surface::fit(size), app.design(), |c| view::render(app, c))?;
+        Ok(frame.rows)
+    }
+
+    fn handle(&mut self, event: Event, size: (usize, usize)) -> io::Result<Flow> {
+        let Event::Input(key) = event else {
+            return Ok(Flow::Idle);
         };
-        if dirty || physical != last {
-            let frame = surface
-                .draw(size, app.design(), |c| view::render(app, c))
-                .map_err(io::Error::other)?;
-            screen.present_rows(frame.rows)?;
-            last = physical;
-            dirty = false;
-        }
-
-        let action = match signals.poll()? {
-            Some(Signal::SIGTSTP) => Action::Suspend,
-            Some(sig) => return Ok(128 + sig as u8),
-            None => {
-                let Some(key) = screen.read(80)? else {
-                    continue;
-                };
-                app.handle(key, size.1.saturating_sub(6).max(1))
-            }
-        };
-
-        match action {
-            Action::Quit => return Ok(0),
-            Action::Suspend => {
-                drop(screen);
-                signals.suspend()?;
-                screen = Screen::with_options(protocols)?;
-                surface = bd_ui::surface::Surface::default();
-                dirty = true;
-            }
-            Action::ExecuteWorkflow | Action::EditFile => {
-                drop(screen);
-                drop(signals);
-                if action == Action::EditFile {
-                    if let Some(path) = app.take_editor_file() {
-                        // A configured executable and whitespace-separated arguments,
-                        // never shell expansion of filenames or editor settings.
-                        let editor = env::var("VISUAL")
-                            .or_else(|_| env::var("EDITOR"))
-                            .unwrap_or_else(|_| "micro".into());
-                        let mut words = editor.split_whitespace();
-                        let result = words.next().map(|program| {
-                            std::process::Command::new(program)
-                                .args(words)
-                                .arg(path)
-                                .status()
-                        });
-                        app.refresh();
-                        app.notice = if matches!(result, Some(Ok(status)) if status.success()) {
-                            Some("Editing complete; review the file before staging".into())
-                        } else {
-                            Some("Editor did not complete; configure VISUAL or EDITOR".into())
-                        };
-                    }
-                } else {
-                    app.execute_pending();
-                }
-                signals = Signals::install()?;
-                screen = Screen::with_options(protocols)?;
-                surface = bd_ui::surface::Surface::default();
-                dirty = true;
-            }
+        let page = surface::fit(size).1.saturating_sub(6).max(1);
+        Ok(match self.app.handle(key, page) {
+            Action::Draw => Flow::Redraw,
             Action::Refresh => {
-                app.refresh();
-                dirty = true;
+                self.app.refresh();
+                Flow::Redraw
             }
-            Action::Draw => dirty = true,
-            Action::Ignore => {}
+            Action::Quit => Flow::Exit,
+            Action::Suspend => Flow::Suspend,
+            Action::Ignore => Flow::Idle,
+            action @ (Action::ExecuteWorkflow | Action::EditFile) => {
+                self.edit = action == Action::EditFile;
+                Flow::Handoff
+            }
+        })
+    }
+
+    fn handoff(&mut self) -> io::Result<()> {
+        if !self.edit {
+            self.app.execute_pending();
+        } else if let Some(path) = self.app.take_editor_file() {
+            // A configured executable and whitespace-separated arguments,
+            // never shell expansion of filenames or editor settings.
+            let editor = env::var("VISUAL")
+                .or_else(|_| env::var("EDITOR"))
+                .unwrap_or_else(|_| "micro".into());
+            let mut words = editor.split_whitespace();
+            let result = words.next().map(|program| {
+                std::process::Command::new(program)
+                    .args(words)
+                    .arg(path)
+                    .status()
+            });
+            self.app.refresh();
+            self.app.notice = if matches!(result, Some(Ok(status)) if status.success()) {
+                Some("Editing complete; review the file before staging".into())
+            } else {
+                Some("Editor did not complete; configure VISUAL or EDITOR".into())
+            };
         }
+        Ok(())
     }
 }

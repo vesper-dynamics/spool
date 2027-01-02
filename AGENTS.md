@@ -10,4 +10,4 @@ Follow the [shared rules](../baby-dragon/AGENTS.md). [HANDOFF.md](HANDOFF.md) sa
 
 - `src/app.rs` (state) and `src/view.rs` (drawing) never touch terminal I/O.
 - Git inspection, diffs and validated mutations stay in bd-git, shared with bd-vcs.
-- `src/main.rs` owns the screen and signals: suspend, resize, termination and clean restoration.
+- `src/main.rs` adapts the application to `bd_terminal::runner`, which owns the screen and signals, and runs Git and the editor in its handoff.

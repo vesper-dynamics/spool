@@ -6,7 +6,8 @@ Updated 2026-12-31.
 
 - Browse status, history and diffs; stage hunks; run everyday Git operations.
 - Normal push never forces. The separate rewrite needs the exact remote state.
-- The terminal is released for Git and the editor, then redrawn.
+- The terminal is released for Git and the editor, then redrawn. `bd_terminal::runner`
+  owns the event loop.
 
 ## Broken or untested
 

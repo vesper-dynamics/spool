@@ -96,7 +96,7 @@ configuration management are not provided by this UI.
 - [`src/app.rs`](src/app.rs): Headless `SpoolApp` state machine (panes, selection, fuzzy filtering, modals, and `bd-git` actions).
 - [`src/view.rs`](src/view.rs): Pure `bd-ui::Canvas` renderer using `status_bar`, `badge`, `spans`, `keybar`, `Frame`, `dialog`, and `scroll_track`.
 - [`src/workflow.rs`](src/workflow.rs): Visible, typed Git action menu; review and effects are owned by bd-git.
-- [`src/main.rs`](src/main.rs): Thin `bd-terminal` event loop owning raw mode, alternate screen, mouse scroll, and POSIX signals; deliberate foreground handoff for Git and editor commands.
+- [`src/main.rs`](src/main.rs): Command line and a thin adapter to `bd_terminal::runner`, which owns raw mode, the alternate screen, and POSIX signals; deliberate foreground handoff for Git and editor commands.
 
 ## Verify
 
