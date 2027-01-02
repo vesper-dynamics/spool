@@ -375,7 +375,7 @@ fn render_diff(app: &SpoolApp, canvas: &mut Canvas, area: Rect) {
                 .as_ref()
                 .is_some_and(|c| c.conflicts.contains(&f.path))
         }) {
-            canvas.document(inner, &format!("Unresolved conflict: {}\n\n[e] Edit in your configured editor.\n[g] Restore a reviewed Git index side.\n[Space] Stage your resolved file.\n\nOpen Git actions to continue or abort the integration.", file.path), 0);
+            canvas.markdown(inner, &format!("Unresolved conflict: {}\n\n[e] Edit in your configured editor.\n[g] Restore a reviewed Git index side.\n[Space] Stage your resolved file.\n\nOpen Git actions to continue or abort the integration.", file.path), 0);
             return;
         }
 
@@ -563,7 +563,7 @@ fn render_modal(app: &SpoolApp, canvas: &mut Canvas) {
                         ..Frame::new(review.title())
                     },
                 );
-                modal.document(inner, review.details(), *scroll);
+                modal.markdown(inner, review.details(), *scroll);
             });
         }
         Mode::NewTag(name, _) => {

@@ -4,7 +4,7 @@ use bd_terminal::{
     runner::{self, Flow, Interactive},
 };
 use bd_theme::{Depth, Theme};
-use bd_ui::surface::{self, Surface};
+use bd_ui::{Surface, fit};
 use spool::{Action, DiffMode, SpoolApp, view};
 use std::{env, io, path::PathBuf, process::ExitCode};
 
@@ -105,7 +105,7 @@ impl Interactive for Ui {
         let app = &self.app;
         let frame = self
             .surface
-            .draw(surface::fit(size), app.design(), |c| view::render(app, c))?;
+            .draw(fit(size), app.design(), |c| view::render(app, c))?;
         Ok(frame.rows)
     }
 
@@ -113,7 +113,7 @@ impl Interactive for Ui {
         let Event::Input(key) = event else {
             return Ok(Flow::Idle);
         };
-        let page = surface::fit(size).1.saturating_sub(6).max(1);
+        let page = fit(size).1.saturating_sub(6).max(1);
         Ok(match self.app.handle(key, page) {
             Action::Draw => Flow::Redraw,
             Action::Refresh => {

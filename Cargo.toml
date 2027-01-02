@@ -7,7 +7,7 @@ bd-git = { version = "^0.5.0", path = "../bd-git" }
 bd-search = { version = "^0.5.0", path = "../bd-search" }
 bd-terminal = { version = "^0.5.0", path = "../bd-terminal", features = ["signals"] }
 bd-theme = { version = "^0.5.0", path = "../bd-theme" }
-bd-ui = { version = "^0.5.0", path = "../bd-ui" }
+bd-ui = { version = "^0.6.0", path = "../bd-ui" }
 
 [package]
 name = "spool"
